@@ -30,7 +30,7 @@ npm run deploy:mainnet   # Base mainnet (8453) — mainnet is already deployed, 
 npm run migrate-metadata:sepolia   # swap in a fresh SkyBudsMetadata and copy all tokens (scripts/migrate_metadata.ts)
 npm run migrate-metadata:mainnet
 ```
-Needs `MNEMONIC` and `ETHERSCAN_API_KEY` in `contracts/.env` (plus `SKYBUDS_ADDRESS` for the migration; the MNEMONIC's first account must own SkyBuds).
+`contracts/.env` (gitignored) holds `ALCHEMY_KEY` (RPC; without it the config falls back to Base's public RPC), `MNEMONIC` (deployer; may be left empty, then only read-only scripts work), `ETHERSCAN_API_KEY`, and `SKYBUDS_ADDRESS` for the migration (the MNEMONIC's first account must own SkyBuds). Never hardcode keys in `hardhat.config.ts`.
 Because `defaultNetwork` is `sepolia`, any bare `npx hardhat ...` command talks to Base Sepolia. Always pass `--network hardhat` for local runs.
 
 Serverless (`cd serverless`):
@@ -102,7 +102,7 @@ URL flags (`lib/utils/featureFlags.ts`): `?view=true` hides all wallet/menus (di
 - `SkyBuds.updateBase64Uri` is `onlyOwner` *and* requires the caller to own the token, so in practice only the contract owner can use it on their own tokens.
 - `get_nfts` doesn't follow Alchemy's `pageKey`, so only the first page (100) of tokens is returned; it also returns an error for the whole batch if any single token is missing metadata.
 - `LoadedSkyBuds` always loads `'base'` (mainnet), even when the app is otherwise on Sepolia.
-- `contracts/hardhat.config.ts` has the Alchemy RPC key hardcoded in the network URLs.
+- An older Alchemy key is still in git history (it was hardcoded in `hardhat.config.ts` until 2026-12-12). Rotate or delete it in the Alchemy dashboard if that hasn't been done.
 - `MetadataEncoding.sol` imports `hardhat/console.sol` and logs in `uintToHexString`.
 - `scene.matrixWorldAutoUpdate` is **false**: the render loop calls `scene.updateMatrixWorld()` once, after walkers/mixers update and before wearables are attached to bones. Code that moves objects and renders outside the loop (e.g. `ScreenshotManager`) must update matrices itself. Island meshes are static (`matrixAutoUpdate = false`).
 - Walker ground height comes from `World.getGroundHeight` (lazily cached raycasts on a 0.1 grid); obstacle/neighbour raycasts run ~15Hz per walker (`Walker.lookAhead`).
