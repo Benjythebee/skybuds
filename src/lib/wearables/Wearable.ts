@@ -148,9 +148,13 @@ export class Wearable{
     _boneWorldMatrix:Matrix4 = new Matrix4()
     instanceMatrix:Matrix4 = new Matrix4()
     _tmpObject: Object3D = new Object3D()
-    updateRotPosition(){
+    /**
+     * @param matricesUpToDate true when the scene's world matrices were just
+     * updated (main loop), which skips recomputing the whole bone chain
+     */
+    updateRotPosition(matricesUpToDate = false){
         const bone = this.targetBone!
-        bone.updateWorldMatrix(true, true)
+        if (!matricesUpToDate) bone.updateWorldMatrix(true, true)
         const localMatrix = bone!.matrix
         this.instanceMatrix.copy(localMatrix)
         this.instanceMatrix.decompose( this._tmpObject.position, this._tmpObject.quaternion, this._tmpObject.scale )
@@ -168,13 +172,13 @@ export class Wearable{
         }
     }
 
-    static updateAll(){
+    static updateAll(matricesUpToDate = false){
         for (const id in Wearable.roots) {
             const root = Wearable.roots[parseInt(id) as WearableID]
             if (root) {
                 for(let i = 0; i < root.count; i++){
                     const hat = root.userData[i] as Wearable
-                    hat.updateRotPosition()
+                    hat.updateRotPosition(matricesUpToDate)
                 }
                 
                 root.instanceMatrix.needsUpdate = true

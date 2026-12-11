@@ -7,10 +7,25 @@ import { Walker } from './Walker'
 import { Wearable } from './wearables/Wearable'
 import { isViewMode } from './utils/featureFlags'
 import SpatialSound from './SpatialSounds'
+import { AdaptiveResolution, quality } from './quality'
 
 export const CONSTANTS= {
 	maxDistance: 40,
-	minDistance: 1
+	// Close enough for the Skybud close-up (0.8)
+	minDistance: 0.4
+}
+
+const BASE_FOV = 30
+/**
+ * The scene is framed for landscape screens. On narrower (portrait) screens
+ * keep the same horizontal field of view instead, so phones see the whole
+ * island rather than a cropped middle.
+ */
+const fovForAspect = (aspect: number) => {
+	const REFERENCE_ASPECT = 1.25
+	if (aspect >= REFERENCE_ASPECT) return BASE_FOV
+	const halfTan = Math.tan(THREE.MathUtils.degToRad(BASE_FOV / 2)) * (REFERENCE_ASPECT / aspect)
+	return Math.min(68, THREE.MathUtils.radToDeg(2 * Math.atan(halfTan)))
 }
 
 export function sceneInitializer(
@@ -30,6 +45,8 @@ export function sceneInitializer(
 	
 
 	const scene = new THREE.Scene()
+	// World matrices are updated once per frame in the render loop
+	scene.matrixWorldAutoUpdate = false
 
 	scene.environmentIntensity = 0.5
 
@@ -56,7 +73,7 @@ export function sceneInitializer(
 	// scene.add(directionalLight,directionalLight2)
 
 	const camera = new THREE.PerspectiveCamera(
-		30,
+		BASE_FOV,
 		canvasRef.clientWidth / canvasRef.clientHeight,
 		0.1,
 		500,
@@ -64,17 +81,25 @@ export function sceneInitializer(
 	
 	const renderer = new THREE.WebGLRenderer({
 		canvas: canvasRef,
-		antialias: true,
-		alpha: true,
-		preserveDrawingBuffer: true,
+		antialias: quality.antialias,
+		// The sky dome covers the whole background, no need for an alpha canvas
+		alpha: false,
+		powerPreference: 'high-performance',
+		stencil: false,
 	})
 
-	renderer.toneMapping = THREE.ACESFilmicToneMapping
+	// Neutral keeps the low-poly palette's colors true (ACES washes them toward grey/orange)
+	renderer.toneMapping = THREE.NeutralToneMapping
 	renderer.toneMappingExposure = 1.0
-	renderer.shadowMap.enabled = true
-	renderer.shadowMap.type = THREE.PCFSoftShadowMap
+	renderer.shadowMap.enabled = quality.shadowMapSize > 0
+	renderer.shadowMap.type = quality.softShadows ? THREE.PCFSoftShadowMap : THREE.PCFShadowMap
+	// Shadows are refreshed on our own schedule (see the render loop)
+	renderer.shadowMap.autoUpdate = false
+	renderer.shadowMap.needsUpdate = true
     camera.position.set(0, 2*4, 5*5)
-	camera.near = 0.01
+	// Not lower: a tiny near plane wastes depth precision and makes far surfaces flicker
+	camera.near = 0.05
+	camera.updateProjectionMatrix()
 	const controls = new OrbitControls(camera, renderer.domElement)
 	controls.minDistance = CONSTANTS.minDistance
 	controls.maxDistance = CONSTANTS.maxDistance
@@ -101,41 +126,61 @@ export function sceneInitializer(
 		controlTarget:controls.target.clone(),
 	}
 	SpatialSound.attachListenerToCamera(camera)
+	const adaptiveResolution = new AdaptiveResolution(renderer)
 	const handleResize = () => {
 		renderer.setSize(window.innerWidth, window.innerHeight)
 		camera.aspect = window.innerWidth / window.innerHeight
+		camera.fov = fovForAspect(camera.aspect)
 		camera.updateProjectionMatrix()
 	}
 	handleResize()
 	window.addEventListener('resize', handleResize)
-	renderer.setSize(window.innerWidth, window.innerHeight)
-	renderer.setPixelRatio(window.devicePixelRatio)
 	renderer.outputColorSpace = THREE.SRGBColorSpace
-	renderer.clearColor()
-	renderer.setClearColor(0x000000, 0)
+	renderer.setClearColor(0x0b1030, 1)
 
 	const clock = new THREE.Clock()
 	const world = new World(scene,controls,camera)
 	world.load()
+	if (import.meta.env.DEV) (window as any).__skybuds = { scene, renderer, camera, world, controls, Walker }
 
 	const frustrum = new THREE.Frustum()
 	Walker.frustrum = frustrum
 	let matrix = new THREE.Matrix4()
+	let frame = 0
 	const animate = () => {
 		stats && stats.begin()
 
 		requestAnimationFrame(animate)
+		const rawDelta = clock.getDelta()
+		// Clamp so a backgrounded tab doesn't make everything jump when it comes back
+		const delta = Math.min(rawDelta, 0.1)
+		adaptiveResolution.update(rawDelta)
+
+		controls?.update(delta)
+		camera.updateMatrixWorld()
 		frustrum.setFromProjectionMatrix(
 			matrix.multiplyMatrices(
 				camera.projectionMatrix,
 				camera.matrixWorldInverse
 			)
 		)
-		const delta = clock.getDelta()
-
-		controls?.update(delta)
+		world.dayNightCycle.pixelRatio = adaptiveResolution.pixelRatio
+		world.dayNightCycle.setShadowFocus(controls.target, camera.position.distanceTo(controls.target))
 		world.update(delta)
-		Wearable.updateAll()
+		// Walkers update in the render loop (not a separate timer) so motion is smooth
+		Walker.updateWalkers(delta, frustrum)
+		// After walkers moved, so a followed Skybud is tracked without lag
+		world.cameraRig.update(delta)
+		// One world-matrix pass for the whole scene, then attach props to the
+		// (now up to date) bones. The renderer is told not to redo it.
+		scene.updateMatrixWorld()
+		Wearable.updateAll(true)
+		Walker.updateAttachments()
+
+		frame++
+		if (frame % quality.shadowUpdateInterval === 0) {
+			renderer.shadowMap.needsUpdate = true
+		}
 		renderer.render(scene, camera)
 		stats && stats.end()
 	}

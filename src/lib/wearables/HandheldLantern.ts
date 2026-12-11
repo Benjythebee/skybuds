@@ -1,4 +1,5 @@
-import { Bone, BufferGeometry, Color, DynamicDrawUsage, InstancedMesh, Matrix4, Mesh, MeshStandardMaterial, Object3D, PointLight, Quaternion, Scene, SpotLight, Vector3 } from "three";
+import { AdditiveBlending, Bone, BufferAttribute, BufferGeometry, Color, DynamicDrawUsage, InstancedMesh, Matrix4, Mesh, MeshStandardMaterial, Object3D, PointLight, Points, PointsMaterial, Quaternion, Scene, SpotLight, Vector3 } from "three";
+import { getGlowTexture } from "../atmosphere/Glow";
 import { GLTFLoader } from "three/examples/jsm/Addons.js";
 import { Walker } from "../Walker";
 import { applyTransforms } from "../utils/utils";
@@ -20,6 +21,10 @@ const lanternSettings = {
 export class HandheldLantern {
     static GLTFLoader = new GLTFLoader()
     static root:InstancedMesh<BufferGeometry,MeshStandardMaterial> // Cache the loaded objects
+    /** One point per lantern: a warm halo for every walker in a single draw call */
+    static glow: Points<BufferGeometry, PointsMaterial> | null = null
+    static glowOffset = new Vector3()
+    static _glowPosition = new Vector3()
     instanceIndex = 0
     position:Vector3 = new Vector3(0, 0, 0)
     rotation:Vector3 = new Vector3(0, 0, 0)
@@ -50,6 +55,9 @@ export class HandheldLantern {
                 mesh.rotation.y += this.rotationNudge.y
                 mesh.rotation.z += this.rotationNudge.z
                 applyTransforms(mesh)
+                mesh.geometry.computeBoundingBox()
+                mesh.geometry.boundingBox!.getCenter(HandheldLantern.glowOffset)
+                HandheldLantern.createGlow(this.scene)
 
                 const instancedMesh = new InstancedMesh(mesh.geometry, mesh.material, 1000)
                 instancedMesh.frustumCulled = false
@@ -84,6 +92,32 @@ export class HandheldLantern {
             throw new Error(`HandheldLantern: has no bone ${boneName}`)
         }
         return bone
+    }
+
+    static createGlow(scene: Scene){
+        if (this.glow) return
+        const geometry = new BufferGeometry()
+        const positions = new BufferAttribute(new Float32Array(1000 * 3), 3)
+        positions.setUsage(DynamicDrawUsage)
+        geometry.setAttribute('position', positions)
+        geometry.setDrawRange(0, 0)
+        const material = new PointsMaterial({
+            map: getGlowTexture(),
+            color: new Color('#ffb35c'),
+            size: 0.22,
+            sizeAttenuation: true,
+            transparent: true,
+            depthWrite: false,
+            blending: AdditiveBlending,
+            fog: false,
+            opacity: 0
+        })
+        this.glow = new Points(geometry, material)
+        this.glow.name = 'lantern_glow'
+        this.glow.frustumCulled = false
+        this.glow.renderOrder = 2
+        this.glow.visible = false
+        scene.add(this.glow)
     }
 
     static isVisible(){
@@ -127,6 +161,8 @@ export class HandheldLantern {
     
     static dispose (waerableHat:HandheldLantern){
         const root = HandheldLantern.root
+        // Model not loaded yet, or this lantern was never registered
+        if (!root || root.userData[waerableHat.instanceIndex] !== waerableHat) return
 
         /**
          * When a hat is removed, the count will be going down
@@ -182,9 +218,13 @@ export class HandheldLantern {
     _boneWorldMatrix:Matrix4 = new Matrix4()
     instanceMatrix:Matrix4 = new Matrix4()
     _tmpObject: Object3D = new Object3D()
-    updateRotPosition(){
+    /**
+     * @param matricesUpToDate true when the scene's world matrices were just
+     * updated (main loop), which skips recomputing the whole bone chain
+     */
+    updateRotPosition(matricesUpToDate = false){
         const bone = this.targetBone!
-        bone.updateWorldMatrix(true, true)
+        if (!matricesUpToDate) bone.updateWorldMatrix(true, true)
         const localMatrix = bone!.matrix
         this.instanceMatrix.copy(localMatrix)
         this.instanceMatrix.decompose( this._tmpObject.position, this._tmpObject.quaternion, this._tmpObject.scale )
@@ -192,16 +232,32 @@ export class HandheldLantern {
         this._tmpObject.updateMatrixWorld()
 
         this.root.setMatrixAt(this.instanceIndex, this._tmpObject.matrixWorld)
+
+        const glow = HandheldLantern.glow
+        if (glow) {
+            const p = HandheldLantern._glowPosition.copy(HandheldLantern.glowOffset).applyMatrix4(this._tmpObject.matrixWorld)
+            const attribute = glow.geometry.getAttribute('position') as BufferAttribute
+            attribute.setXYZ(this.instanceIndex, p.x, p.y, p.z)
+            attribute.needsUpdate = true
+            glow.geometry.setDrawRange(0, this.root.count)
+        }
     }
 
     get isNight(){
         return !this.walker.world.dayNightCycle.isDay
     }
 
-    update(){
+    update(matricesUpToDate = false){
         if(this.root){
-            this.updateRotPosition()
+            this.updateRotPosition(matricesUpToDate)
             this.root.instanceMatrix.needsUpdate = true
+
+            const glow = HandheldLantern.glow
+            if (glow) {
+                const night = this.walker.world.dayNightCycle.nightFactor
+                glow.material.opacity = 0.85 * night
+                glow.visible = this.isNight && night > 0.05
+            }
 
             // Handle light on nighttime
             if(this.isNight && !HandheldLantern.isVisible()){

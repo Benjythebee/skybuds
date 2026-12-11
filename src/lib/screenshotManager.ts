@@ -3,8 +3,6 @@ import * as THREE from "three"
 import CameraFrameManager from "./cameraFrameManager";
 import { Walker } from "./Walker";
 
-const screenshotSize = 4096;
-
 export type Shots = 'fullshot'|'cowboyshot'|'closeup'|'mediumcloseup'|'mediumshot'|'mediumcloseupshot'|'closeupshot';
 
 
@@ -34,7 +32,9 @@ export class ScreenshotManager {
 
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
 
-    this.renderer.setSize(screenshotSize, screenshotSize);
+    // Resized to the requested size on every capture. Allocating 4096x4096
+    // up front cost hundreds of MB of GPU memory (a crash risk on phones).
+    this.renderer.setSize(1, 1);
 
     const camera = new THREE.PerspectiveCamera( 30, 1, 0.1, 500 );
     camera.frustumCulled = false;
@@ -198,6 +198,8 @@ export class ScreenshotManager {
     try {
       
       this._setBackground();
+      // The main loop owns world-matrix updates; make sure the posed character is current
+      this.scene.updateMatrixWorld();
       renderer.render(this.scene, this.camera);
       let imgData = renderer.domElement.toDataURL(strMime,extension=='jpeg'?0.55:0.9);
       if(base64Trimmed){

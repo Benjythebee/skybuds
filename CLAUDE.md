@@ -78,6 +78,7 @@ The function base URL (`https://faas-sfo3-....doserverless.co/.../skybuds/<actio
 ### Web app (`src/`)
 - `index.tsx` → `app.tsx`: `SceneProvider` (creates the Three scene once) + `Web3Provider` (wagmi/RainbowKit, chains `base` + `baseSepolia`) + react-query for the world loader.
 - `store/SceneContext.tsx` — exposes `world`, `scene`, `camera`, `controls`, `screenshotManager`, `moveCamera` (GSAP camera tween). Access with `useSceneContext()`.
+- `lib/cameraRig.ts` — `World.instance.cameraRig` eases the OrbitControls target and zoom every frame (`followTarget` for a Skybud, `moveTo` for a point); `Walker.focusWalker` / `unFocusWalker` and `World.moveCamera` go through it. Don't set `controls.target` or the camera position directly while it is moving.
 - `lib/sceneInitiliazer.ts` (sic) — renderer, camera, OrbitControls, stats, render loop; renders into `<canvas id="canvas-render">`.
 - `lib/World.ts` — singleton (`World.instance`); loads `/assets/island.glb`, owns day/night cycle, spatial sounds, fireflies, lighthouse, lanterns.
 - `lib/Walker.ts` — the character. Heavy use of statics: `Walker.walkers` (all instances), shared GLTF loader, raycast picking, focus/unfocus, `Walker.updateWalkers(dt, frustum)`. State machine via `CharacterState` (Idle, Waving, Walking, Walkingwith, Sitting, Talking) with a state queue; behavior is driven by `speed`, `laziness`, `talkative`. `Walker.create(world, ..., meta, isNew)`.

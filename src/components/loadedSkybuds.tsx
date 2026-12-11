@@ -14,7 +14,12 @@ export const LoadedSkyBuds = () => {
     const {data,isLoading} = useSkybuds('base');
 
     React.useEffect(() => { 
-        if(world && data.length){
+        if(!world || !data.length) return
+        let cancelled = false
+        // The NFT list can arrive before Character.glb has loaded (cached
+        // data, slow network): wait for the model before spawning walkers.
+        Walker.ready.then(() => {
+            if(cancelled) return
             data.forEach((skyBud) => {
                 if(Walker.walkers.find((w)=>w.walkerInfo.tokenId == parseInt(skyBud.tokenId))){
                     // already loaded that tokenid
@@ -48,6 +53,9 @@ export const LoadedSkyBuds = () => {
                 }
 
             })
+        })
+        return () => {
+            cancelled = true
         }
     },[world,data])
 

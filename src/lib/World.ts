@@ -14,16 +14,19 @@ import {
   PerspectiveCamera,
   Raycaster,
   Scene,
+  Sphere,
   SphereGeometry,
   SpotLight,
   Vector3
 } from 'three'
 import { GLTFLoader, OrbitControls } from 'three/examples/jsm/Addons.js'
 import { gui } from './config'
+import { bakeSwayWeights, getWindMaterial } from './atmosphere/materials'
+import { Glow } from './atmosphere/Glow'
 import DayNightCycle from './dayNightCycle'
 import { LightObject } from './LightObject'
 import { setupLightHouseBeam } from './object/LightHouseBeam'
-import gsap from 'gsap'
+import { CameraRig } from './cameraRig'
 import SpatialSound from './SpatialSounds'
 
 /***
@@ -93,6 +96,7 @@ export class World {
 
   meshesExcludingIsland: Mesh[] = []
   lightObjects: LightObject[] = []
+  cameraRig: CameraRig
   debugGrid: GridHelper = null!
   innerBoundingBoxHelper: Box3Helper = null!
   constructor(
@@ -117,7 +121,8 @@ export class World {
       console.error(`Error loading ${url}`)
     }
 
-    this.dayNightCycle = new DayNightCycle(this.scene)
+    this.dayNightCycle = new DayNightCycle(this.scene, this.camera)
+    this.cameraRig = new CameraRig(this.camera, this.controls)
     this.renderGrid()
 
     World.instance = this
@@ -152,6 +157,7 @@ export class World {
 
   lightHouseBeam: ReturnType<typeof setupLightHouseBeam> & {
     target: Group
+    glow: Glow
   } = null!
   private setupLights = () => {
     this.island.traverse((child) => {
@@ -160,13 +166,21 @@ export class World {
           ;(child as any).material!.side = FrontSide
         }
         if (((child as any).material as MeshStandardMaterial).emissiveMap) {
+          if (child.name.includes('M_Light_House')) {
+            // The lighthouse shares its material with the campfire, but they
+            // light up on different schedules
+            ;(child as Mesh).material = ((child as Mesh).material as MeshStandardMaterial).clone()
+          }
           // Fire-like color
           const newLightObject = new LightObject(this, child as any)
           this.lightObjects.push(newLightObject)
           if (child.name.includes('M_Fire_Wood')) {
-            newLightObject.setLightColor(new Color('#ff0000'))
+            newLightObject.setLightColor(new Color('#ff9440'))
             newLightObject.isFlickering = true
             newLightObject.isConstant = true
+            newLightObject.lightStrength = 1.3
+            newLightObject.light.distance = 4
+            newLightObject.setGlow('#ff8a3a', 0.9, 0.9)
           }
           if (child.name.includes('M_Light_House')) {
 
@@ -191,12 +205,22 @@ export class World {
 
             parent.position.copy(newPos)
             target.position.copy(targetPos)
+
+            // The lamp room gets the halo, not the base of the tower
+            newLightObject.glow?.sprite.removeFromParent()
+            newLightObject.glow = null
+            newLightObject.isFlickering = false
+            const lampGlow = new Glow('#fff1b8', 1.6, 0.8)
+            lampGlow.sprite.position.copy(newPos)
+            this.scene.add(lampGlow.sprite)
+
             this.lightHouseBeam = {
               light,
               parent,
               mesh: lightMesh,
               spotlightHelper,
-              target: target
+              target: target,
+              glow: lampGlow
             }
 
             spotlightHelper.update()
@@ -209,9 +233,11 @@ export class World {
           }
 
           if (child.name.includes('lantern')) {
-            newLightObject.light.angle = Math.PI / 1.2
-            newLightObject.light.penumbra = 0.5
-            newLightObject.light.position.add(new Vector3(0, -0.65, 0))
+            newLightObject.light.angle = Math.PI / 2.4
+            newLightObject.light.penumbra = 0.8
+            newLightObject.light.distance = 2.2
+            newLightObject.light.position.add(new Vector3(0, -0.6, 0))
+            newLightObject.setGlow('#ffc46b', 0.5, 0.85)
           }
         }
       }
@@ -263,6 +289,13 @@ export class World {
 
     asset.scene.position.set(0, -4, 0)
     this.island = asset.scene
+    // The island never moves: compute its matrices now and freeze them.
+    // (Freezing used to happen on a timer, and if no frame had rendered by
+    // then, e.g. in a background tab, the island stayed at y=0.)
+    this.island.updateMatrixWorld(true)
+    this.island.traverse((child) => {
+      child.matrixAutoUpdate = false
+    })
 
     // Find the actual mesh in the loaded model
     this.island.traverse((child) => {
@@ -276,6 +309,17 @@ export class World {
         } else {
           this.meshesExcludingIsland.push(child as Mesh)
         }
+        // Tiny rocks don't need to render into the shadow map
+        if (child.name.startsWith('M_Rock')) {
+          const box = new Box3().setFromObject(child)
+          if (box.max.y - box.min.y < 0.5) child.castShadow = false
+        }
+        // Vegetation sways in the wind
+        if (/^M_(Tree|Bamboo|Grass)/.test(child.name)) {
+          const mesh = child as Mesh
+          bakeSwayWeights(mesh)
+          mesh.material = getWindMaterial(mesh.material as MeshStandardMaterial)
+        }
       }
     })
 
@@ -285,8 +329,9 @@ export class World {
     const source = new Box3().setFromObject(this.baseMesh)
     const min = source.min.clone().setZ(-6).setX(-8).setY(-1)
     const max = source.max.clone().setZ(8).setX(8)
+    // (This used to subtract 4 from max.y to make up for the island's world
+    // matrix not being computed yet; it is now, see above.)
     this.innerBoundingBox = new Box3().setFromPoints([min, max])
-    this.innerBoundingBox.max.add(new Vector3(0, -4, 0))
     /**
      * Add debug helper for the bounding box
      */
@@ -299,13 +344,6 @@ export class World {
     this.innerBoundingBoxHelper.updateMatrix()
     // this.baseMesh.visible = false
     this.scene.add(this.island)
-
-    setTimeout(() => {
-          this.island.traverse((child) => {
-          child.matrixWorldNeedsUpdate = false,
-          child.matrixAutoUpdate = false
-        })
-    },1000)
 
   }
 
@@ -339,6 +377,78 @@ export class World {
     return new Vector3(x, max.y, z)
   }
 
+  /**
+   * Ground height under (x, z), or null when there is no walkable ground.
+   *
+   * Raycasting the island for every walker every frame is the main CPU cost
+   * of the world, so heights are sampled lazily on a small grid and cached
+   * (the island never moves). Between samples the low-poly surface is close
+   * to planar, so bilinear interpolation is accurate to a fraction of a mm.
+   */
+  private groundCache = new Map<number, number>()
+  private static GROUND_CELL = 0.1
+  private groundRayOrigin = new Vector3()
+  private static DOWN = new Vector3(0, -1, 0)
+
+  private sampleGround(ix: number, iz: number): number {
+    const key = ix * 100000 + iz
+    const cached = this.groundCache.get(key)
+    if (cached !== undefined) return cached
+    const cell = World.GROUND_CELL
+    const height = this.raycastGround(ix * cell, iz * cell)
+    const value = height === null ? NaN : height
+    this.groundCache.set(key, value)
+    return value
+  }
+
+  private raycastGround(x: number, z: number): number | null {
+    if (!this.baseMesh || !this.innerBoundingBox) return null
+    this.groundRayOrigin.set(x, this.innerBoundingBox.max.y + 1, z)
+    this.raycaster.far = 2
+    this.raycaster.set(this.groundRayOrigin, World.DOWN)
+    const hit = this.raycaster.intersectObject(this.baseMesh, false)
+    return hit.length > 0 ? hit[0].point.y : null
+  }
+
+  /** World-space bounding spheres of the static props, computed once */
+  private obstacleSpheres: { mesh: Mesh; sphere: Sphere }[] = []
+
+  /** Props whose bounds are within `range` of `position` (walkers only raycast these) */
+  getObstaclesNear(position: Vector3, range: number, out: Mesh[] = []): Mesh[] {
+    out.length = 0
+    if (this.obstacleSpheres.length === 0 && this.meshesExcludingIsland.length > 0) {
+      for (const mesh of this.meshesExcludingIsland) {
+        if (!mesh.geometry.boundingSphere) mesh.geometry.computeBoundingSphere()
+        const sphere = mesh.geometry.boundingSphere!.clone().applyMatrix4(mesh.matrixWorld)
+        this.obstacleSpheres.push({ mesh, sphere })
+      }
+    }
+    for (const { mesh, sphere } of this.obstacleSpheres) {
+      const limit = sphere.radius + range
+      if (sphere.center.distanceToSquared(position) < limit * limit) out.push(mesh)
+    }
+    return out
+  }
+
+  getGroundHeight(x: number, z: number): number | null {
+    const cell = World.GROUND_CELL
+    const fx = x / cell
+    const fz = z / cell
+    const ix = Math.floor(fx)
+    const iz = Math.floor(fz)
+    const h00 = this.sampleGround(ix, iz)
+    const h10 = this.sampleGround(ix + 1, iz)
+    const h01 = this.sampleGround(ix, iz + 1)
+    const h11 = this.sampleGround(ix + 1, iz + 1)
+    if (Number.isNaN(h00 + h10 + h01 + h11)) {
+      // Near an edge: be exact
+      return this.raycastGround(x, z)
+    }
+    const tx = fx - ix
+    const tz = fz - iz
+    return (h00 * (1 - tx) + h10 * tx) * (1 - tz) + (h01 * (1 - tx) + h11 * tx) * tz
+  }
+
   public get paused() {
     return worldParameters.paused
   }
@@ -353,15 +463,16 @@ export class World {
     }
 
     this.lightObjects.forEach((lightObject) => {
-      lightObject.update()
+      lightObject.update(delta)
     })
 
     if (this.lightHouseBeam) {
-      const timeOfDay = this.dayNightCycle.getTimeOfDay()
-      let intensity = 1 - Math.sin(timeOfDay * Math.PI)
+      const intensity = this.dayNightCycle.nightFactor
       this.lightHouseBeam.light.intensity = intensity * 5
       this.lightHouseBeam.mesh.material.uniforms.intensityModifier.value =
-        intensity
+        intensity * 0.8
+      this.lightHouseBeam.mesh.visible = intensity > 0.01
+      this.lightHouseBeam.glow.setStrength(intensity)
 
       const radius = 5
       const speed = 0.2 // radians per second
@@ -401,54 +512,16 @@ export class World {
 
   }
 
+  /** Smoothly moves the orbit target (and optionally the zoom) to a point */
   moveCamera = (value: {
-    // left half center
     targetX?: number
     targetY?: number
     targetZ?: number
     distance?: number
   }) => {
-    const controls = this.controls
-    const camera = this.camera
-    if (!controls) return new Promise((resolve) => resolve(false))
-    return new Promise((resolve) => {
-      gsap.to(controls.target, {
-        x: value.targetX ?? 0,
-        y: value.targetY ?? 0,
-        z: value.targetZ ?? 0,
-        duration: 1
-      })
-
-      gsap
-        .fromTo(
-          controls,
-          {
-            maxDistance: controls.getDistance(),
-            minDistance: controls.getDistance()
-            // minPolarAngle: controls.getPolarAngle(),
-            // maxPolarAngle: controls.getPolarAngle(),
-            // minAzimuthAngle: controls.getAzimuthalAngle(),
-            // maxAzimuthAngle: controls.getAzimuthalAngle(),
-          },
-          {
-            maxDistance: value.distance,
-            minDistance: value.distance,
-            // minPolarAngle: Math.PI / 2 - 0.11,
-            // maxPolarAngle: Math.PI / 2 + 0.11,
-            // minAzimuthAngle: Infinity,
-            // maxAzimuthAngle: Infinity,
-            duration: 1
-          }
-        )
-        .then(() => {
-          // controls.minPolarAngle = 0
-          // controls.maxPolarAngle = Math.PI
-          controls.minDistance = 0.05
-          controls.maxDistance = 40
-          // controls.minAzimuthAngle = Infinity
-          // controls.maxAzimuthAngle = Infinity
-        })
-      resolve(true)
-    })
+    return this.cameraRig.moveTo(
+      new Vector3(value.targetX ?? 0, value.targetY ?? 0, value.targetZ ?? 0),
+      { distance: value.distance }
+    )
   }
 }

@@ -36,6 +36,11 @@ type Props = {
 	firefliesPerGroup: number; // Number of fireflies in each group
 	groupRadius: Vector3; // Radius of each group
 	noiseTexture: Texture | null; // Optional texture for noise effects
+	center?: Vector3; // Where the swarm lives
+	size?: number; // World size of a particle
+	amplitude?: number; // How far particles wander
+	speed?: number; // Wander speed
+	minAngularSize?: number; // Minimum on-screen size (radians)
 };
 
 const defaultProps = {
@@ -60,6 +65,7 @@ export class FireFlies {
 	private firefliesPerGroup: number; // Number of fireflies in each group
 	private groupRadius: Vector3; // Radius for grouping fireflies
 	fireflyMaterial: FireFlyMaterial;
+	private center: Vector3;
 
 	/**
 	 * Constructs the FireFlies instance.
@@ -75,11 +81,18 @@ export class FireFlies {
 			this.Uniforms.uNoiseTexture.value = props.noiseTexture; // Assign noise texture if provided
 		}
 
-		// Create a firefly geometry
-		const fireflyGeometry = new PlaneGeometry(0.05, 0.05); // Adjust the size of the firefly as desired
+		this.center = props.center ?? new Vector3(0, 0, 0);
+
+		// Unit quad, scaled in the shader
+		const fireflyGeometry = new PlaneGeometry(1, 1);
 
 		// Create a firefly material
-		this.fireflyMaterial = new FireFlyMaterial();
+		this.fireflyMaterial = new FireFlyMaterial({
+			size: props.size,
+			amplitude: props.amplitude,
+			speed: props.speed,
+			minAngularSize: props.minAngularSize
+		});
 
 		// Create a firefly object using instanced rendering
 		this.fireflyCount = this.groupCount * this.firefliesPerGroup; // Calculate total firefly count
@@ -107,7 +120,7 @@ export class FireFlies {
 
 		for (let i = 0; i < groupCount; i++) {
 			// Calculate a random center position for each group
-			const groupCenter = new Vector3(0, 0, 0); // Can be modified for dynamic positioning
+			const groupCenter = this.center.clone();
 
 			// Set positions for fireflies within the group
 			for (let j = 0; j < firefliesPerGroup; j++) {
@@ -128,6 +141,7 @@ export class FireFlies {
 			}
 		}
 		this.fireflyParticles.renderOrder = 1; // Set render order to ensure proper layering
+		this.fireflyParticles.frustumCulled = false; // Positions are animated in the shader
 		this.fireflyParticles.instanceMatrix.needsUpdate = true; // Mark the instance matrix for update
 	}
 
@@ -135,6 +149,10 @@ export class FireFlies {
 	 * Updates the uniforms each frame.
 	 * @param uTime The elapsed time since the last frame.
 	 */
+	setVisible(visible: boolean) {
+		this.fireflyParticles.visible = visible;
+	}
+
 	update(delta: number) {
 		this.Uniforms.uTime.value += delta;
 		this.fireflyMaterial.updateTime(this.Uniforms.uTime.value);

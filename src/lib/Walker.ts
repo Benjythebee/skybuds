@@ -17,7 +17,8 @@ import {
   Bone,
   Vector2,
   Euler,
-  Clock
+  MathUtils,
+  Spherical
 } from 'three'
 import { World, worldParameters } from './World'
 import { GLTFLoader, SkeletonUtils } from 'three/examples/jsm/Addons.js'
@@ -29,6 +30,7 @@ import { isViewMode } from './utils/featureFlags'
 import { applyTransforms, gaussianRandom } from './utils/utils'
 import { SpeechBubble } from './SpeechBubble'
 import { HandheldLantern } from './wearables/HandheldLantern'
+import { applyRimLight } from './atmosphere/materials'
 
 const conversationalHellos = [
   'Hello!',
@@ -227,23 +229,19 @@ export class Walker {
   debugRayCaster: Raycaster = new Raycaster()
 
   static animationManager: AnimationManager = new AnimationManager()
-  static clock: Clock = new Clock()
-  static interval: NodeJS.Timeout | null = null
 
   rngInterval: NodeJS.Timeout | null = null
+  static THINK_INTERVAL = 1 / 15
+  private static nextId = 0
+  private thinkTimer = Math.random() * Walker.THINK_INTERVAL
   private _sittingRNG = 0.5
 
   constructor(
     public world: World,
     props: walkerParams
   ) {
-    this.id = Walker.walkers.length
-
-    if (!Walker.interval) {
-      Walker.interval = setInterval(() => {
-        Walker.updateWalkers(Walker.clock.getDelta(), Walker.frustrum)
-      }, 1000 / 30) // 30 fps
-    }
+    // Unique for the session: walkers.length would repeat after a removal
+    this.id = Walker.nextId++
 
     this.object = props.cube
     this.mesh = props.mesh
@@ -292,6 +290,8 @@ export class Walker {
 
     this.handheldLantern = new HandheldLantern(this.scene, this)
 
+    this.updateBoundingBox()
+
     this.rngInterval = setInterval(() => {
       const stdVariation = 0.15 + this.walkerInfo.laziness * 0.2
       this._sittingRNG = gaussianRandom(0.5, stdVariation)
@@ -324,27 +324,43 @@ export class Walker {
     Walker.animationManager.updateSpeed(this, speed)
   }
 
+  /** Camera distance and look-at height for the Skybud close-up */
+  static FOCUS_DISTANCE = 0.8
   static async focusWalker(walker: Walker) {
-    const camera = World.instance.camera as PerspectiveCamera
+    const world = World.instance
+    const camera = world.camera as PerspectiveCamera
 
     this.focusedWalker = walker
 
-    let worldPosition = new Vector3()
-    walker.collisionMesh.getWorldPosition(worldPosition)
-    worldPosition.add(new Vector3(0, Walker.size / 5, 0))
+    // Glide over to the Skybud and keep following it while it walks.
+    // Hold still while it is paused (e.g. moved away for the mint screenshot).
+    const lookAtHeight = Walker.size / 2
+    world.cameraRig.followTarget(
+      (out) => {
+        if (!walker.object || walker.paused) return false
+        out.copy(walker.object.position)
+        out.y += lookAtHeight
+        return true
+      },
+      {
+        distance: Walker.FOCUS_DISTANCE,
+        // A slightly raised, three-quarter view, whatever angle we came from
+        polar: MathUtils.clamp(
+          new Spherical()
+            .setFromVector3(camera.position.clone().sub(world.controls.target))
+            .phi,
+          1.05,
+          1.4
+        ),
+        duration: 1.4
+      }
+    )
 
-    //create mesh at new worldPosition
-    await World.instance.moveCamera({
-      targetX: worldPosition.x,
-      targetY: worldPosition.y,
-      targetZ: worldPosition.z,
-      distance: 0.8
-    })
-    // // Make the walker face the camera
+    // Make the walker face where the camera will end up (the azimuth is kept)
     const direction = new Vector3(
-      camera.position.x - walker.object.position.x,
+      camera.position.x - world.controls.target.x,
       0,
-      camera.position.z - walker.object.position.z
+      camera.position.z - world.controls.target.z
     ).normalize()
 
     walker.direction.copy(direction)
@@ -381,22 +397,19 @@ export class Walker {
     if (this.focusedWalker) {
       this.focusedWalker = null
       this.events.emit('walkerUnselected')
-      // Reset camera state
-      const cameraInit = World.instance.camera.userData.initPosition.clone()
-      const controlTarget = World.instance.camera.userData.controlTarget.clone()
-      // World.instance.camera.position.set(cameraInit.position.x, cameraInit.position.y, cameraInit.position.z);
-      await World.instance.moveCamera({
-        targetX: controlTarget.x,
-        targetY: controlTarget.y,
-        targetZ: controlTarget.z,
-        distance: 18
+      // Glide back out to the island view: same angle around the island as
+      // now, initial height and distance
+      const camera = World.instance.camera
+      const islandTarget = camera.userData.controlTarget as Vector3
+      const initOffset = (camera.userData.initPosition as Vector3)
+        .clone()
+        .sub(islandTarget)
+      const initView = new Spherical().setFromVector3(initOffset)
+      await World.instance.cameraRig.moveTo(islandTarget, {
+        distance: initView.radius,
+        polar: initView.phi,
+        duration: 1.8
       })
-      World.instance.controls.target = controlTarget
-      World.instance.camera.position.set(
-        cameraInit.x,
-        cameraInit.y,
-        cameraInit.z
-      )
     }
   }
 
@@ -431,6 +444,16 @@ export class Walker {
     return this.world.scene as Scene
   }
 
+  private static resolveReady: () => void = () => {}
+  /**
+   * Resolves once Character.glb is loaded and walkers can be created.
+   * Await it before calling Walker.create from anything that can run early
+   * (e.g. API data arriving before the model).
+   */
+  static ready: Promise<void> = new Promise<void>((resolve) => {
+    Walker.resolveReady = resolve
+  })
+
   static async loadRoot(sceneRoot: Scene) {
     const assets = await Walker.gltfLoader.loadAsync('/assets/Character.glb')
 
@@ -459,25 +482,67 @@ export class Walker {
       Walker.size = bb.max.y - bb.min.y
       Walker.rootCharacter = newParent
       sceneRoot.add(newParent)
+      Walker.resolveReady()
     }
   }
+
+  private static frameCounter = 0
+  private animationDelta = 0
+  private inView = true
 
   static updateWalkers(deltaTime: number, frustrum: Frustum): void {
     if (Walker.walkers.length === 0) return
     if (worldParameters.paused) return
+    Walker.frameCounter++
+    const cameraPosition = World.instance?.camera.position
     // Update each walker
     this.walkers.forEach((walker) => {
-      if (!walker.isInFrustum(frustrum)) return
+      walker.inView = walker.isInFrustum(frustrum)
+      if (!walker.inView) return
       walker.update(deltaTime)
-      walker.handheldLantern.update()
     })
     Walker.animationManager.characterDataMap.forEach(
       (characterData, walker) => {
-        if (!walker.isInFrustum(frustrum)) return
-        characterData.mixer.update(deltaTime)
+        if (!walker.inView) return
+        // Animation LOD: far away Skybuds are a few pixels tall, animating
+        // them at 20-30fps is invisible and saves most of the mixer cost
+        walker.animationDelta += deltaTime
+        let step = 1
+        if (cameraPosition && Walker.focusedWalker !== walker) {
+          const d2 = walker.object.position.distanceToSquared(cameraPosition)
+          step = d2 < 100 ? 1 : d2 < 400 ? 2 : 3
+        }
+        if ((Walker.frameCounter + walker.id) % step !== 0) return
+        characterData.mixer.update(walker.animationDelta)
+        walker.animationDelta = 0
       }
     )
   }
+
+  /**
+   * Runs after the scene's world matrices are up to date (bones included),
+   * so attached props don't each have to recompute their bone chain.
+   */
+  static updateAttachments(): void {
+    this.walkers.forEach((walker) => {
+      if (!walker.inView) return
+      walker.handheldLantern.update(true)
+    })
+  }
+
+  /** Cheap frustum-culling box around the walker (no hierarchy traversal) */
+  private updateBoundingBox() {
+    if (!this.boundingBox) return
+    const p = this.object.position
+    const r = Math.max(0.3, Walker.size)
+    this.boundingBox.min.set(p.x - r, p.y - 0.05, p.z - r)
+    this.boundingBox.max.set(p.x + r, p.y + r * 2, p.z + r)
+  }
+
+  private static _obstacles: Mesh[] = []
+  private static _nearbyWalkers: Mesh[] = []
+  private static _rayStart = new Vector3()
+  private static _rayDirection = new Vector3()
 
   static setWalkerState(index: number, state: CharacterState) {
     if (this.walkers[index]) {
@@ -515,118 +580,34 @@ export class Walker {
     }
 
 
-    const oldPosition = this.object.position.clone()
     // Calculate new position based on direction and speed
     const newPosition = this.object.position
       .clone()
       .add(this.direction.clone().multiplyScalar(this.speed * deltaTime))
 
-    // Cast ray from above the new position to find the height at that point
-    const rayStart = new Vector3(
-      newPosition.x,
-      this.world.innerBoundingBox!.max.y + 1,
-      newPosition.z
-    )
-    const rayDirection = new Vector3(0, -1, 0)
+    // Height of the ground at that point (cached raycasts, see World.getGroundHeight)
+    const groundY = this.world.getGroundHeight(newPosition.x, newPosition.z)
 
-    this.raycaster.set(rayStart, rayDirection)
-    const groundIntersections = this.raycaster.intersectObject(
-      this.world.baseMesh!
-    )
+    if (Walker.isDebug) this.directionHelper.setDirection(this.direction)
 
-    this.directionHelper.setDirection(this.direction)
-
-    if (groundIntersections.length > 0) {
+    if (groundY !== null) {
       // Found surface point, update y position
-      newPosition.y = groundIntersections[0].point.y
+      newPosition.y = groundY
 
       // Update cube position
       this.object.position.copy(newPosition)
 
-      this.object.rotation.y = Math.atan2(this.direction.x, this.direction.z)
+      // Turn smoothly toward the walking direction instead of snapping
+      const targetAngle = Math.atan2(this.direction.x, this.direction.z)
+      let diff = targetAngle - this.object.rotation.y
+      diff = Math.atan2(Math.sin(diff), Math.cos(diff))
+      this.object.rotation.y += diff * (1 - Math.exp(-8 * deltaTime))
 
-      if (Walker.focusedWalker?.id == this.id) {
-        // Move controls to new position so we're always following the walker but  we allow the camera to move freely
-        const camera = World.instance.camera
-
-        const delta = newPosition.clone().sub(oldPosition)
-
-        World.instance.controls.target = newPosition.add(
-          new Vector3(0, Walker.size / 2, 0)
-        )
-        camera.position.add(delta)
-      }
-
-      // console.log('newPosition',newPosition)
-      // Update bounding box
-      this.boundingBox?.setFromObject(this.object)
-
-      const collisions = []
-      const collisionWithOtherWalker: Object3D[] = []
-      const otherWalkers = this.otherWalkers.map(
-        (walker) => walker.collisionMesh
-      )
-      this.collisionRayCasters.forEach((raycaster, index) => {
-        raycaster.far = 0.25
-        // set raycaster origin and direction, but set one raycaster go toward the front-left and the other go toward the front-right of the walker
-        const offset = index == 0 ? 0.15 : -0.15 // Adjust the offset for left or right
-        const rayStart = this.object.position
-          .clone()
-          .add(new Vector3(0, 0.1, 0))
-        // console.log(this.direction.x,Math.sin(futureRotation.y),Math.cos(futureRotation.y))
-        const rayDirection = new Vector3(
-          this.direction.x + offset * Math.sin(this.direction.y),
-          0,
-          this.direction.z + offset * Math.cos(this.direction.y)
-        ).normalize()
-        raycaster.set(rayStart, rayDirection)
-
-        /**
-         * Debugging
-         */
-        if (index == 0) {
-          this.collision1Helper.setDirection(rayDirection)
-        } else {
-          this.collision2Helper.setDirection(rayDirection)
-        }
-
-        const collisionIntersects = raycaster.intersectObjects(
-          this.world.meshesExcludingIsland
-        )
-        if (collisionIntersects.length > 0) {
-          collisions.push(collisionIntersects[0])
-        }
-
-        const collisionWithOtherWalkers =
-          raycaster.intersectObjects(otherWalkers)
-        if (collisionWithOtherWalkers.length > 0) {
-          collisionWithOtherWalker.push(collisionWithOtherWalkers[0].object)
-        }
-      })
-
-      if (collisionWithOtherWalker.length > 0) {
-        if (isViewMode) return // in view mode, we dont want to trigger conversations
-        if (!this.world.dayNightCycle.isDay) return // at night time, we dont want to trigger conversations
-        if (Math.random() < 0.5) {
-          let otherWalker: Walker = (collisionWithOtherWalker[0] as any).walker
-
-          if (otherWalker.currentState == CharacterState.SITTING) {
-            // ignore if sitting
-            return
-          }
-
-          // For 5 seconds, don't re-play a conversation - to avoid spam
-          if (
-            this.lastConversationTime + 10000 < Date.now() &&
-            otherWalker.lastConversationTime + 10000 < Date.now()
-          ) {
-            this.converseWithWalker(otherWalker)
-          }
-        }
-      }
-
-      if (collisions.length > 0) {
-        this.changeWalkerDirection()
+      this.thinkTimer -= deltaTime
+      if (this.thinkTimer <= 0) {
+        const interval = Walker.THINK_INTERVAL - this.thinkTimer
+        this.thinkTimer = Walker.THINK_INTERVAL
+        if (this.lookAhead(interval)) return
       }
     } else {
       // No surface found, change direction
@@ -640,7 +621,7 @@ export class Walker {
 
     // Randomly change direction occasionally
     let num = gaussianRandom(0.5, 0.15)
-    if (num < 0.005) {
+    if (num < 0.005 && Math.random() < deltaTime * 30) {
       this.changeWalkerDirection()
     }
 
@@ -657,6 +638,100 @@ export class Walker {
     }
 
     this.updateState()
+  }
+
+  /**
+   * Raycasts ahead for obstacles and other walkers. This is the expensive part
+   * of a walker's update, so it runs ~15 times a second (staggered between
+   * walkers) rather than every rendered frame.
+   * @returns true when the rest of this frame's update should be skipped
+   */
+  private lookAhead(interval: number): boolean {
+    // Update bounding box (used for frustum culling)
+    this.updateBoundingBox()
+
+    const collisions = []
+    const collisionWithOtherWalker: Object3D[] = []
+    const position = this.object.position
+
+    // Only raycast against what is actually close: the rays are 0.25 long
+    const obstacles = this.world.getObstaclesNear(position, 0.4, Walker._obstacles)
+    const otherWalkers = Walker._nearbyWalkers
+    otherWalkers.length = 0
+    for (const walker of Walker.walkers) {
+      if (walker === this) continue
+      if (walker.object.position.distanceToSquared(position) < 0.6 * 0.6) {
+        otherWalkers.push(walker.collisionMesh)
+      }
+    }
+    if (obstacles.length === 0 && otherWalkers.length === 0) return false
+
+    this.collisionRayCasters.forEach((raycaster, index) => {
+      raycaster.far = 0.25
+      // set raycaster origin and direction, but set one raycaster go toward the front-left and the other go toward the front-right of the walker
+      const offset = index == 0 ? 0.15 : -0.15 // Adjust the offset for left or right
+      const rayStart = Walker._rayStart.copy(position)
+      rayStart.y += 0.1
+      const rayDirection = Walker._rayDirection.set(
+        this.direction.x + offset * Math.sin(this.direction.y),
+        0,
+        this.direction.z + offset * Math.cos(this.direction.y)
+      ).normalize()
+      raycaster.set(rayStart, rayDirection)
+
+      /**
+       * Debugging
+       */
+      if (Walker.isDebug) {
+        if (index == 0) {
+          this.collision1Helper.setDirection(rayDirection)
+        } else {
+          this.collision2Helper.setDirection(rayDirection)
+        }
+      }
+
+      if (obstacles.length > 0) {
+        const collisionIntersects = raycaster.intersectObjects(obstacles, false)
+        if (collisionIntersects.length > 0) {
+          collisions.push(collisionIntersects[0])
+        }
+      }
+
+      if (otherWalkers.length > 0) {
+        const collisionWithOtherWalkers =
+          raycaster.intersectObjects(otherWalkers, false)
+        if (collisionWithOtherWalkers.length > 0) {
+          collisionWithOtherWalker.push(collisionWithOtherWalkers[0].object)
+        }
+      }
+    })
+
+    if (collisionWithOtherWalker.length > 0) {
+      if (isViewMode) return true // in view mode, we dont want to trigger conversations
+      if (!this.world.dayNightCycle.isDay) return true // at night time, we dont want to trigger conversations
+      // Same odds per second as the old fixed 30Hz timer (0.5 per tick)
+      if (Math.random() < 1 - Math.pow(0.5, interval * 30)) {
+        let otherWalker: Walker = (collisionWithOtherWalker[0] as any).walker
+
+        if (otherWalker.currentState == CharacterState.SITTING) {
+          // ignore if sitting
+          return true
+        }
+
+        // For 5 seconds, don't re-play a conversation - to avoid spam
+        if (
+          this.lastConversationTime + 10000 < Date.now() &&
+          otherWalker.lastConversationTime + 10000 < Date.now()
+        ) {
+          this.converseWithWalker(otherWalker)
+        }
+      }
+    }
+
+    if (collisions.length > 0) {
+      this.changeWalkerDirection()
+    }
+    return false
   }
 
   private converseWithWalker(otherWalker: Walker) {
@@ -809,17 +884,15 @@ export class Walker {
 
     // Shrink island bounds a bit to keep walkers away from edges
     const margin = 1
-    const shrunkBounds = this.world.innerBoundingBox.clone()
-    shrunkBounds.min.add(new Vector3(margin, 0, margin))
-    shrunkBounds.max.sub(new Vector3(margin, 0, margin))
+    const { min, max } = this.world.innerBoundingBox
 
     // Check if walker is outside shrunk bounds
-    const walkerPosition = this.object.position.clone()
+    const walkerPosition = this.object.position
     return (
-      walkerPosition.x < shrunkBounds.min.x ||
-      walkerPosition.x > shrunkBounds.max.x ||
-      walkerPosition.z < shrunkBounds.min.z ||
-      walkerPosition.z > shrunkBounds.max.z
+      walkerPosition.x < min.x + margin ||
+      walkerPosition.x > max.x - margin ||
+      walkerPosition.z < min.z + margin ||
+      walkerPosition.z > max.z - margin
     )
   }
 
@@ -860,6 +933,18 @@ export class Walker {
       }
     }
 
+    if (this.rngInterval) {
+      clearInterval(this.rngInterval)
+      this.rngInterval = null
+    }
+    if (this.speechBubble) {
+      this.scene.remove(this.speechBubble.getSprite())
+      this.speechBubble.dispose()
+      this.speechBubble = null
+    }
+    HandheldLantern.dispose(this.handheldLantern)
+    ;(this.mesh.material as MeshStandardMaterial).dispose()
+
     Walker.animationManager.removeCharacter(this)
     this.collisionMesh.removeFromParent()
     this.collisionMesh.geometry.dispose()
@@ -869,6 +954,13 @@ export class Walker {
     this.boundingBox = null
     this.object = null!
     this.raycaster = null!
+  }
+
+  /** Removes a walker from the island (e.g. an unminted Skybud whose creation was cancelled) */
+  static destroy(walker: Walker) {
+    if (Walker.focusedWalker === walker) Walker.focusedWalker = null
+    const index = Walker.walkers.indexOf(walker)
+    if (index > -1) Walker.removeWalker(index)
   }
 
   static removeWalker(index: number) {
@@ -897,8 +989,10 @@ export class Walker {
     }
 
     const material = new MeshStandardMaterial({
-      color: walkerMeta.color
+      color: walkerMeta.color,
+      roughness: 0.65
     })
+    applyRimLight(material)
 
     const newParent = SkeletonUtils.clone(Walker.rootCharacter)
     newParent.name = 'walker_parent'

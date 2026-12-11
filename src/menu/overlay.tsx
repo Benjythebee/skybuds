@@ -218,6 +218,11 @@ export const Overlay: React.FC<any> = () => {
     setSelectingColor(false)
     Walker.unFocusWalker()
     setOpen(false)
+    // Closing an unminted Skybud cancels its creation: take it off the island.
+    // Keep it while a mint transaction is pending, it is about to become real.
+    if (walker && !walker.isMinted && !isMinting) {
+      Walker.destroy(walker)
+    }
     setWalker(null)
   }
 
