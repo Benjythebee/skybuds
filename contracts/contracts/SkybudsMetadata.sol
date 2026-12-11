@@ -176,7 +176,7 @@ contract SkyBudsMetadata is MetadataEncoding,Ownable {
     
     // Check if a token has a specific wearable
     function hasWearable(uint256 tokenId, uint256 wearableId) public view tokenExists(tokenId) returns (bool) {
-        return hasWearable(_tokenMetadata[tokenId].encodedMetadata, wearableId);
+        return _hasWearable(_tokenMetadata[tokenId].encodedMetadata, wearableId);
     }
     
     // Get the isTalkative property for a token
@@ -191,7 +191,7 @@ contract SkyBudsMetadata is MetadataEncoding,Ownable {
     
     // Get the speed property formatted as a string (e.g., "0.42")
     function getSpeedFormatted(uint256 tokenId) public view tokenExists(tokenId) returns (string memory) {
-        return getSpeedFormatted(_tokenMetadata[tokenId].encodedMetadata);
+        return toDecimalValue(_getSpeed(_tokenMetadata[tokenId].encodedMetadata));
     }
     
     // Get the laziness property for a token
@@ -201,7 +201,7 @@ contract SkyBudsMetadata is MetadataEncoding,Ownable {
     
     // Get the laziness property formatted as a string (e.g., "0.75")
     function getLazinessFormatted(uint256 tokenId) public view tokenExists(tokenId) returns (string memory) {
-        return getLazinessFormatted(_tokenMetadata[tokenId].encodedMetadata);
+        return toDecimalValue(_getLaziness(_tokenMetadata[tokenId].encodedMetadata));
     }
 
     // Get the color property for a token
@@ -209,8 +209,9 @@ contract SkyBudsMetadata is MetadataEncoding,Ownable {
         return getColorFormatted(_tokenMetadata[tokenId].encodedMetadata);
     }
     
-    // Update the wearables for a token
-    function updateWearables(uint256 tokenId, uint256[] memory wearableIds) public tokenExists(tokenId) {
+    // Update the wearables for a token.
+    // onlyOwner: the owner is the SkyBuds contract, which checks token ownership before calling.
+    function updateWearables(uint256 tokenId, uint256[] memory wearableIds) public onlyOwner tokenExists(tokenId) {
         SkyBudData storage data = _tokenMetadata[tokenId];
         
         // Decode current metadata
@@ -227,7 +228,7 @@ contract SkyBudsMetadata is MetadataEncoding,Ownable {
 
 
     // Update the base64 URI for a token
-    function updateBase64Uri(uint256 tokenId, string memory base64Uri) public tokenExists(tokenId) {
+    function updateBase64Uri(uint256 tokenId, string memory base64Uri) public onlyOwner tokenExists(tokenId) {
         SkyBudData storage data = _tokenMetadata[tokenId];
         data.base64Uri = base64Uri;
         
@@ -240,7 +241,7 @@ contract SkyBudsMetadata is MetadataEncoding,Ownable {
     }
     
     // Delete a token's metadata
-    function deleteTokenMetadata(uint256 tokenId) public tokenExists(tokenId) {
+    function deleteTokenMetadata(uint256 tokenId) public onlyOwner tokenExists(tokenId) {
         delete _tokenMetadata[tokenId];
     }
 }

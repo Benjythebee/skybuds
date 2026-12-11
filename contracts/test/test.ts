@@ -3,6 +3,7 @@ import { ethers } from "hardhat";
 import { NameStorage, SkyBuds, SkyBudsMetadata } from "../typechain-types";
 import { SignerWithAddress } from "@nomicfoundation/hardhat-ethers/signers";
 import { decodeMetadata, encodeMetadata } from "./test_utils";
+import { migrateMetadata } from "../scripts/lib/migrateMetadata";
 
 const names = ['a','b','c','d','e','f','g','h','i','j']
 
@@ -278,6 +279,82 @@ skyBuds.updateWearables(2,[1,2,3])
       ).to.be.revertedWith(
         "URI query for nonexistent token"
       );
+    });
+  });
+
+  describe("Metadata access control", function () {
+    const mint = (from = owner) =>
+      skyBuds.connect(from).mint(mockMetadata.wearables,mockMetadata.laziness,mockMetadata.speed,mockMetadata.isTalkative,mockMetadata.color,mockMetadata.imageUri);
+
+    it("Should reject direct calls to the metadata contract from anyone", async function () {
+      await mint(collector1);
+      // collector1 owns token 1, owner deployed everything: neither may bypass SkyBuds
+      for (const caller of [collector1, collector2, owner]) {
+        await expect(skyBudsMetadata.connect(caller).updateWearables(1, [3]))
+          .to.be.revertedWithCustomError(skyBudsMetadata, "OwnableUnauthorizedAccount");
+        await expect(skyBudsMetadata.connect(caller).updateBase64Uri(1, "evil"))
+          .to.be.revertedWithCustomError(skyBudsMetadata, "OwnableUnauthorizedAccount");
+        await expect(skyBudsMetadata.connect(caller).deleteTokenMetadata(1))
+          .to.be.revertedWithCustomError(skyBudsMetadata, "OwnableUnauthorizedAccount");
+        await expect(skyBudsMetadata.connect(caller).setMetadata(1, [3], false, 1, 1, "#000000", "evil"))
+          .to.be.revertedWithCustomError(skyBudsMetadata, "OwnableUnauthorizedAccount");
+      }
+      expect(await skyBudsMetadata.getBase64Uri(1)).to.equal(mockMetadata.imageUri);
+      expect(await skyBudsMetadata.tokenDataExists(1)).to.equal(true);
+    });
+
+    it("Token owner can still update wearables through SkyBuds", async function () {
+      await mint(collector1);
+      await skyBuds.connect(collector1).updateWearables(1, [5, 6]);
+      expect(await skyBudsMetadata.hasWearable(1, 5)).to.equal(true);
+      expect(await skyBudsMetadata.hasWearable(1, 1)).to.equal(false);
+    });
+
+    it("Non-owner of the token cannot update wearables through SkyBuds", async function () {
+      await mint(collector1);
+      await expect(skyBuds.connect(collector2).updateWearables(1, [5]))
+        .to.be.revertedWith("Only the owner can update wearables");
+    });
+
+    it("Formatted getters and hasWearable return values instead of reverting", async function () {
+      await mint();
+      expect(await skyBudsMetadata.getSpeedFormatted(1)).to.equal("0.60");
+      expect(await skyBudsMetadata.getLazinessFormatted(1)).to.equal("0.02");
+      expect(await skyBudsMetadata.hasWearable(1, 50)).to.equal(true);
+      expect(await skyBudsMetadata.hasWearable(1, 7)).to.equal(false);
+    });
+  });
+
+  describe("Metadata migration", function () {
+    it("Copies every token to a new metadata contract and switches SkyBuds to it", async function () {
+      await skyBuds.connect(collector1).mint(mockMetadata.wearables,mockMetadata.laziness,mockMetadata.speed,mockMetadata.isTalkative,mockMetadata.color,mockMetadata.imageUri);
+      await skyBuds.connect(collector2).mint([],100,0,0,'#00ff00',"/9j/4AAQSkZJRg");
+      const urisBefore = [await skyBuds.tokenURI(1), await skyBuds.tokenURI(2)];
+      const oldAddress = await skyBuds.contractSkybudsMetadata();
+
+      const { newMetadataAddress } = await migrateMetadata(skybudsAddress, () => {});
+
+      expect(await skyBuds.contractSkybudsMetadata()).to.equal(newMetadataAddress);
+      expect(newMetadataAddress).to.not.equal(oldAddress);
+      expect([await skyBuds.tokenURI(1), await skyBuds.tokenURI(2)]).to.deep.equal(urisBefore);
+
+      const newMetadata = await ethers.getContractAt("SkyBudsMetadata", newMetadataAddress);
+      expect(await newMetadata.owner()).to.equal(skybudsAddress);
+      await expect(newMetadata.connect(owner).updateWearables(1, [3]))
+        .to.be.revertedWithCustomError(newMetadata, "OwnableUnauthorizedAccount");
+
+      // minting and updating keep working against the new contract
+      await skyBuds.connect(collector1).updateWearables(1, [9]);
+      expect(await newMetadata.hasWearable(1, 9)).to.equal(true);
+      await skyBuds.mint([],1,1,0,'#000001',"/9j/4AAQ");
+      expect(await newMetadata.tokenDataExists(3)).to.equal(true);
+    });
+
+    it("Refuses to run when the signer does not own SkyBuds", async function () {
+      await skyBuds.transferOwnership(collector1.address);
+      let error: unknown;
+      try { await migrateMetadata(skybudsAddress, () => {}); } catch (e) { error = e; }
+      expect(String(error)).to.contain("is not the SkyBuds owner");
     });
   });
 
