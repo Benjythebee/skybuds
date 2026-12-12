@@ -359,6 +359,18 @@ const DURATION = {
   fog: [50, 110]
 } satisfies Record<WeatherKind, [number, number]>
 
+/**
+ * Odds of what follows a clear stretch ('clear': it just stays clear a while
+ * longer). With the durations above that's about 10-11% of the time
+ * raining, 7% foggy and 5% snowing (it was 13% rain, 7% snow).
+ */
+const SPELL_ODDS: [WeatherKind, number][] = [
+  ['rain', 0.35],
+  ['fog', 0.3],
+  ['snow', 0.17],
+  ['clear', 0.18]
+]
+
 const between = ([min, max]: [number, number]) => min + Math.random() * (max - min)
 
 /**
@@ -402,8 +414,12 @@ export class Weather {
   }
 
   private pickSpell(): WeatherKind {
-    const r = Math.random()
-    return r < 0.45 ? 'rain' : r < 0.75 ? 'fog' : 'snow'
+    let r = Math.random()
+    for (const [kind, odds] of SPELL_ODDS) {
+      r -= odds
+      if (r < 0) return kind
+    }
+    return 'clear'
   }
 
   /** Pins a weather (null goes back to the automatic schedule) */
