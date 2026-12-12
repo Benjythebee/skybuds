@@ -96,6 +96,8 @@ export type SkyBudMetadata = {
   attributes: SkyBudAttributes[]
   external_url: string
   tokenId: string
+  /** ISO date of the mint, added by the get_nfts function (absent on older deploys) */
+  mintedAt?: string | null
 }
 
 export const getAttribute = <T extends any>(data:SkyBudMetadata,name: SkyBudAttributes['trait_type']) => {

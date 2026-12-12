@@ -85,7 +85,8 @@ export class LightObject {
      * Constant lights (campfire) keep burning during the day.
      */
     computeLevel(){
-        const night = this.world.dayNightCycle.nightFactor
+        // Lamps also come on by day in fog / heavy rain
+        const night = this.world.dayNightCycle.lampFactor
         if (!this.active) return 0
         return this.isConstant ? 0.3 + 0.7 * night : night
     }

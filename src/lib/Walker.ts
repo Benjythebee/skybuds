@@ -31,6 +31,7 @@ import { applyTransforms, gaussianRandom } from './utils/utils'
 import { SpeechBubble } from './SpeechBubble'
 import { HandheldLantern } from './wearables/HandheldLantern'
 import { applyRimLight } from './atmosphere/materials'
+import { PartyHat } from './wearables/PartyHat'
 
 const conversationalHellos = [
   'Hello!',
@@ -170,6 +171,17 @@ type WalkerMetaInfo = {
   description: string
   /** Set for Skybuds loaded from the chain: where to read image_url from when it is empty. */
   chain?: 'base' | 'testnet'
+  /** When the token was minted (from the API), used for birthdays */
+  mintedAt?: Date | null
+}
+
+type GoToOptions = {
+  /** How close counts as arrived */
+  radius?: number
+  /** Seconds before giving up (default: from the distance and speed) */
+  timeout?: number
+  /** Called once: true on arrival, false when the walker gave up */
+  onDone?: (arrived: boolean) => void
 }
 
 type walkerParams = {
@@ -221,6 +233,22 @@ export class Walker {
 
   hatWearables: Record<string, Wearable> | null = null
   handheldLantern: HandheldLantern
+  partyHat: PartyHat | null = null
+
+  /**
+   * Routine control, driven by IslandLife: a point to walk to, and a pose to
+   * hold once there (sitting by the campfire, waiting under a tree...)
+   */
+  goal: Vector3 | null = null
+  private goalRadius = 0.06
+  private goalTimeLeft = 0
+  private goalDone: ((arrived: boolean) => void) | null = null
+  /** Seconds left walking sideways around an obstacle before steering to the goal again */
+  private avoidTime = 0
+  private avoidSide = 1
+  heldPose: CharacterState | null = null
+  /** Multiplies the walking speed (hurrying out of the rain, trudging in snow) */
+  speedFactor = 1
   static collisionMaterial = new MeshStandardMaterial({
     color: 0xff0000,
     visible: false,
@@ -306,6 +334,124 @@ export class Walker {
 
   get speed() {
     return this.walkerInfo.speed
+  }
+
+  /** Actual walking speed in units per second */
+  get walkSpeed() {
+    // Very slow Skybuds still get somewhere when they have a destination
+    const base = this.goal ? Math.max(this.speed, 0.12) : this.speed
+    return base * this.speedFactor
+  }
+
+  /** Walks to a point, avoiding obstacles. Replaces any previous goal. */
+  goTo(target: Vector3, options: GoToOptions = {}) {
+    this.cancelGoal()
+    this.releasePose()
+    this.goal = target.clone()
+    this.goalRadius = options.radius ?? 0.06
+    const distance = Math.hypot(
+      target.x - this.object.position.x,
+      target.z - this.object.position.z
+    )
+    this.goalTimeLeft =
+      options.timeout ?? Math.min(150, 15 + (distance / this.walkSpeed) * 2)
+    this.goalDone = options.onDone ?? null
+    this.avoidTime = 0
+    this.avoidSide = Math.random() < 0.5 ? 1 : -1
+  }
+
+  /** Stops heading for the goal without calling its callback */
+  cancelGoal() {
+    this.goal = null
+    this.goalDone = null
+  }
+
+  private finishGoal(arrived: boolean) {
+    const done = this.goalDone
+    this.goal = null
+    this.goalDone = null
+    done?.(arrived)
+  }
+
+  /** Stays in a looping pose (until releasePose), optionally turning toward a point */
+  holdPose(state: CharacterState, facing?: Vector3) {
+    this.cancelGoal()
+    this.stateQueue.length = 0
+    this.currentStateDuration = 0
+    this.heldPose = state
+    if (facing) this.faceTowards(facing)
+    if (this.currentState !== state) {
+      this.currentState = state
+      Walker.animationManager.setCharacterState(
+        this,
+        state,
+        state === CharacterState.SITTING ? 1.2 : 0.5
+      )
+    }
+  }
+
+  releasePose() {
+    if (!this.heldPose) return
+    this.heldPose = null
+    // Anything queued while holding (e.g. the wave when the Skybud is clicked) plays next
+    this.currentStateDuration = 0
+    this.currentState = CharacterState.WALKING
+    Walker.animationManager.setCharacterState(this, CharacterState.WALKING, 0.6)
+  }
+
+  /** Sets the direction to face (and walk) toward a world point */
+  faceTowards(point: Vector3) {
+    const dx = point.x - this.object.position.x
+    const dz = point.z - this.object.position.z
+    const length = Math.hypot(dx, dz)
+    if (length < 1e-4) return
+    this.direction.set(dx / length, 0, dz / length)
+  }
+
+  /** Free to react to something (not holding a pose, not mid-conversation...) */
+  get isAvailable() {
+    return (
+      !this.paused &&
+      !this.heldPose &&
+      this.currentState === CharacterState.WALKING &&
+      this.stateQueue.length === 0
+    )
+  }
+
+  /** Stops to wave toward a point (a shooting star, the airship, a friend) */
+  waveAt(point?: Vector3) {
+    if (!this.isAvailable) return false
+    if (point) this.faceTowards(point)
+    // A short wave: the full clip is almost 5 seconds
+    this.addStateToQueue(CharacterState.WAVING, { duration: 2.6, loop: false }, true)
+    return true
+  }
+
+  /** Shows a speech bubble for a few seconds */
+  say(text: string, seconds = 3) {
+    this.clearSpeech()
+    const bubble = new SpeechBubble(text)
+    this.scene.add(bubble.getSprite())
+    bubble.followObject(this.object)
+    this.speechBubble = bubble
+    setTimeout(() => {
+      if (this.speechBubble === bubble) this.clearSpeech()
+    }, seconds * 1000)
+  }
+
+  private clearSpeech() {
+    if (!this.speechBubble) return
+    this.scene.remove(this.speechBubble.getSprite())
+    this.speechBubble.dispose()
+    this.speechBubble = null
+  }
+
+  /** Turns smoothly toward `direction` (also while standing still) */
+  private turnTowardsDirection(deltaTime: number) {
+    const targetAngle = Math.atan2(this.direction.x, this.direction.z)
+    let diff = targetAngle - this.object.rotation.y
+    diff = Math.atan2(Math.sin(diff), Math.cos(diff))
+    this.object.rotation.y += diff * (1 - Math.exp(-8 * deltaTime))
   }
 
   static hideAllWalkers(except: Walker[]) {
@@ -500,7 +646,9 @@ export class Walker {
     // Update each walker
     this.walkers.forEach((walker) => {
       walker.inView = walker.isInFrustum(frustrum)
-      if (!walker.inView) return
+      // Off-screen Skybuds are frozen, unless they are on their way somewhere
+      // (the campfire, shelter): they must still arrive
+      if (!walker.inView && !walker.goal) return
       walker.update(deltaTime)
     })
     Walker.animationManager.characterDataMap.forEach(
@@ -529,6 +677,7 @@ export class Walker {
     this.walkers.forEach((walker) => {
       if (!walker.inView) return
       walker.handheldLantern.update(true)
+      walker.partyHat?.update()
     })
   }
 
@@ -572,20 +721,27 @@ export class Walker {
       this.speechBubble.followObject(this.object)
     }
     if (this.paused) return
+    if (this.heldPose) {
+      this.turnTowardsDirection(deltaTime)
+      return
+    }
     if (
       this.currentState == CharacterState.TALKING ||
       this.currentState == CharacterState.SITTING ||
       this.currentState == CharacterState.WAVING
     ) {
+      this.turnTowardsDirection(deltaTime)
       this.updateState()
       return
     }
+
+    if (this.goal && this.steerToGoal(deltaTime)) return
 
 
     // Calculate new position based on direction and speed
     const newPosition = this.object.position
       .clone()
-      .add(this.direction.clone().multiplyScalar(this.speed * deltaTime))
+      .add(this.direction.clone().multiplyScalar(this.walkSpeed * deltaTime))
 
     // Height of the ground at that point (cached raycasts, see World.getGroundHeight)
     const groundY = this.world.getGroundHeight(newPosition.x, newPosition.z)
@@ -600,10 +756,7 @@ export class Walker {
       this.object.position.copy(newPosition)
 
       // Turn smoothly toward the walking direction instead of snapping
-      const targetAngle = Math.atan2(this.direction.x, this.direction.z)
-      let diff = targetAngle - this.object.rotation.y
-      diff = Math.atan2(Math.sin(diff), Math.cos(diff))
-      this.object.rotation.y += diff * (1 - Math.exp(-8 * deltaTime))
+      this.turnTowardsDirection(deltaTime)
 
       this.thinkTimer -= deltaTime
       if (this.thinkTimer <= 0) {
@@ -611,9 +764,18 @@ export class Walker {
         this.thinkTimer = Walker.THINK_INTERVAL
         if (this.lookAhead(interval)) return
       }
+    } else if (this.goal) {
+      // The destination can't be reached on foot
+      this.finishGoal(false)
     } else {
       // No surface found, change direction
       this.changeWalkerDirection()
+    }
+
+    if (this.goal) {
+      // Heading somewhere: no wandering, bounds or random naps
+      this.updateState()
+      return
     }
 
     // Check if walker is outside island bounds
@@ -640,6 +802,49 @@ export class Walker {
     }
 
     this.updateState()
+  }
+
+  /**
+   * Points the walker at its goal (or around an obstacle in the way).
+   * @returns true when the goal was just reached or given up on
+   */
+  private steerToGoal(deltaTime: number): boolean {
+    const goal = this.goal!
+    const position = this.object.position
+    const dx = goal.x - position.x
+    const dz = goal.z - position.z
+    const distance = Math.hypot(dx, dz)
+    if (distance <= this.goalRadius) {
+      this.finishGoal(true)
+      return true
+    }
+    this.goalTimeLeft -= deltaTime
+    if (this.goalTimeLeft <= 0) {
+      this.finishGoal(false)
+      return true
+    }
+    if (this.avoidTime > 0) {
+      this.avoidTime -= deltaTime
+    } else {
+      this.direction.set(dx / distance, 0, dz / distance)
+    }
+    return false
+  }
+
+  /** Walks sideways for a moment to get around whatever is between us and the goal */
+  private sidestep() {
+    const goal = this.goal!
+    const dx = goal.x - this.object.position.x
+    const dz = goal.z - this.object.position.z
+    const length = Math.hypot(dx, dz) || 1
+    // Perpendicular to the goal direction, tilted slightly forward
+    this.direction
+      .set(-dz * this.avoidSide + dx * 0.3, 0, dx * this.avoidSide + dz * 0.3)
+      .divideScalar(length)
+      .normalize()
+    this.avoidTime = 0.5
+    // Keep trying the same side, but flip now and then in case it is a dead end
+    if (Math.random() < 0.15) this.avoidSide *= -1
   }
 
   /**
@@ -715,7 +920,10 @@ export class Walker {
       if (Math.random() < 1 - Math.pow(0.5, interval * 30)) {
         let otherWalker: Walker = (collisionWithOtherWalker[0] as any).walker
 
-        if (otherWalker.currentState == CharacterState.SITTING) {
+        if (
+          otherWalker.currentState == CharacterState.SITTING ||
+          otherWalker.heldPose
+        ) {
           // ignore if sitting
           return true
         }
@@ -731,7 +939,15 @@ export class Walker {
     }
 
     if (collisions.length > 0) {
-      this.changeWalkerDirection()
+      if (this.goal) {
+        // Close to the goal, the goal itself is often next to a prop
+        // (campfire stones, a tree trunk): just go for it
+        const near =
+          Math.hypot(this.goal.x - position.x, this.goal.z - position.z) < 0.3
+        if (!near) this.sidestep()
+      } else {
+        this.changeWalkerDirection()
+      }
     }
     return false
   }
@@ -873,6 +1089,9 @@ export class Walker {
         const animationDuration = Walker.animationManager.getAnimationDuration(
           nextState.state
         )
+        // Hold the state for the length of its clip (without this it ended
+        // on the very next frame)
+        this.currentStateDuration = animationDuration || 0
         this.addStateToQueue(prevState, { duration: 0, loop: true }, true)
         setTimeout(() => {
           this.currentStateDuration = 0
@@ -939,11 +1158,10 @@ export class Walker {
       clearInterval(this.rngInterval)
       this.rngInterval = null
     }
-    if (this.speechBubble) {
-      this.scene.remove(this.speechBubble.getSprite())
-      this.speechBubble.dispose()
-      this.speechBubble = null
-    }
+    this.clearSpeech()
+    this.cancelGoal()
+    this.partyHat?.dispose()
+    this.partyHat = null
     HandheldLantern.dispose(this.handheldLantern)
     ;(this.mesh.material as MeshStandardMaterial).dispose()
 
@@ -988,7 +1206,8 @@ export class Walker {
       image_url: meta?.image_url || '',
       creator: meta?.creator || 'unknown',
       description: meta?.description || 'A Skybud',
-      chain: meta?.chain
+      chain: meta?.chain,
+      mintedAt: meta?.mintedAt ?? null
     }
 
     const material = new MeshStandardMaterial({

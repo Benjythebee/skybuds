@@ -14,7 +14,7 @@ import { FireFlies } from './utils/fireflies'
 import { quality } from './quality'
 import { Sky } from './atmosphere/Sky'
 import { Clouds } from './atmosphere/Clouds'
-import { createAtmosphereState, sampleAtmosphere } from './atmosphere/palette'
+import { AtmosphereState, createAtmosphereState, sampleAtmosphere } from './atmosphere/palette'
 import { atmosphereUniforms } from './atmosphere/materials'
 
 /** Center of the interesting part of the island (world space) */
@@ -27,6 +27,32 @@ const _axisX = new Vector3()
 const _axisY = new Vector3()
 const _origin = new Vector3()
 const _up = new Vector3(0, 1, 0)
+
+/** How the weather bends the palette, set every frame by Weather (all 0..1) */
+export type WeatherInfluence = {
+  /** Grey sky, dim sun, no stars */
+  overcast: number
+  /** Thick low fog closing in around the island */
+  fog: number
+  /** Light rain haze (fog that only closes in a little) */
+  haze: number
+  /** Dark enough by day for lanterns and lamps to come on */
+  gloom: number
+  /** Extra wind for swaying vegetation */
+  wind: number
+}
+
+const FOG_NEAR = 38
+const FOG_FAR = 170
+const _grey = new Color()
+const _fogTint = new Color('#c9cfd6')
+
+/** Pulls a color toward its own grey (and slightly toward a mid grey) */
+const overcastColor = (c: Color, amount: number, brightness: number) => {
+  const l = c.r * 0.2126 + c.g * 0.7152 + c.b * 0.0722
+  _grey.setRGB(l * brightness + 0.06, l * brightness + 0.065, l * brightness + 0.08)
+  c.lerp(_grey, amount)
+}
 
 const smoothstep = (a: number, b: number, x: number) => {
   const t = Math.min(1, Math.max(0, (x - a) / (b - a)))
@@ -61,6 +87,8 @@ class DayNightCycle {
   /** Center / radius of the area the shadow map covers (follows the camera) */
   private shadowFocus = ISLAND_FOCUS.clone()
   private shadowRadius = SHADOW_RADIUS
+  /** Camera distance to its target (fog thickness is relative to it) */
+  private cameraDistance = 26
   private lightDirection = new Vector3(0, 1, 0)
 
   readonly sunDirection = new Vector3()
@@ -70,6 +98,23 @@ class DayNightCycle {
   pixelRatio = 1
 
   constantTime = false
+
+  weather: WeatherInfluence = { overcast: 0, fog: 0, haze: 0, gloom: 0, wind: 0 }
+
+  /** 0..1 how much lamps and lanterns should glow: night, or a gloomy day */
+  get lampFactor() {
+    return Math.max(this.nightFactor, this.weather.gloom)
+  }
+
+  /** 0..1 how visible the stars are (night and clear skies) */
+  get starVisibility() {
+    return this.state.stars
+  }
+
+  /** Whether lanterns are out: at night, or by day in fog / heavy rain */
+  get lampsOn() {
+    return !this.isDay || this.weather.gloom > 0.5
+  }
 
   // Debug values
   sunHelper: DirectionalLightHelper
@@ -106,7 +151,7 @@ class DayNightCycle {
     this.ambientLight = new HemisphereLight(0xffffff, 0x444444, 1)
     this.scene.add(this.ambientLight)
 
-    this.fog = new Fog(0xffffff, 38, 170)
+    this.fog = new Fog(0xffffff, FOG_NEAR, FOG_FAR)
     this.scene.fog = this.fog
 
     this.sky = new Sky(quality.starCount)
@@ -233,6 +278,7 @@ class DayNightCycle {
   private updateCycle(time: number): void {
     const { sunHeight } = this.computeSunAngleAndHeight(time)
     const state = sampleAtmosphere(time, this.state)
+    this.applyWeather(state)
 
     this.sunDirection.copy(this.computeSunPosition(time)).normalize()
     this.moonDirection.copy(this.computeSunPosition(time, true)).normalize()
@@ -253,6 +299,22 @@ class DayNightCycle {
 
     // Fog matches the horizon so the island melts into the sky
     this.fog.color.copy(state.horizon).lerp(state.bottom, 0.25)
+    const w = this.weather
+    if (w.fog > 0.001 || w.haze > 0.001) {
+      // Thick fog brightens toward a soft grey (by day) and closes in
+      this.fog.color.lerp(_fogTint, w.fog * 0.45 * (1 - this.nightFactor * 0.8))
+      // Relative to what the camera looks at, so the subject stays readable
+      // and only the distance disappears (whole island or a close-up alike)
+      const close = Math.max(w.fog, w.haze * 0.45)
+      const d = this.cameraDistance
+      this.fog.near = FOG_NEAR + (d * 0.35 - FOG_NEAR) * close
+      this.fog.far = FOG_FAR + (d * 1.5 + 6 - FOG_FAR) * close
+    } else {
+      this.fog.near = FOG_NEAR
+      this.fog.far = FOG_FAR
+    }
+    atmosphereUniforms.uWind.value = 1 + w.wind
+    this.clouds.setOvercast(w.overcast)
 
     // Clouds keep a little self-light so they stay soft at night
     this.clouds.setAmbientTint(state.zenith, 0.35 + this.nightFactor * 0.15)
@@ -261,13 +323,32 @@ class DayNightCycle {
     atmosphereUniforms.uRimColor.value.copy(state.horizon).lerp(state.keyColor, 0.4)
     atmosphereUniforms.uRimStrength.value = 0.28 + this.nightFactor * 0.25
 
-    this.fireflies?.fireflyMaterial.setOpacity(this.nightFactor * 0.9)
-    this.fireflies?.setVisible(this.nightFactor > 0.02)
-    const dayFactor = (1 - this.nightFactor) * smoothstep(0.1, 0.45, sunHeight)
+    // Fireflies and pollen hide from the rain and snow
+    const clearSky = 1 - w.overcast
+    this.fireflies?.fireflyMaterial.setOpacity(this.nightFactor * 0.9 * clearSky)
+    this.fireflies?.setVisible(this.nightFactor * clearSky > 0.02)
+    const dayFactor = (1 - this.nightFactor) * smoothstep(0.1, 0.45, sunHeight) * clearSky
     this.motes?.fireflyMaterial.setOpacity(dayFactor * 0.3)
     this.motes?.setVisible(dayFactor > 0.02)
 
     if (this.sunHelper.visible) this.sunHelper.update()
+  }
+
+  /** Greys out the palette for rain / snow / fog before it is applied */
+  private applyWeather(state: AtmosphereState) {
+    const w = this.weather
+    const amount = w.overcast
+    if (amount <= 0.001) return
+    // Snow and fog stay bright, rain is darker
+    const brightness = 1.05 - amount * 0.15
+    overcastColor(state.zenith, amount * 0.75, brightness)
+    overcastColor(state.horizon, amount * 0.7, brightness)
+    overcastColor(state.bottom, amount * 0.6, brightness)
+    overcastColor(state.hemiSky, amount * 0.6, 1)
+    overcastColor(state.keyColor, amount * 0.5, 1)
+    state.keyIntensity *= 1 - amount * 0.6
+    state.sunGlow *= 1 - amount * 0.85
+    state.stars *= 1 - amount * 0.9
   }
 
   /**
@@ -276,6 +357,7 @@ class DayNightCycle {
    * Skybud. Same cost either way.
    */
   public setShadowFocus(target: Vector3, cameraDistance: number) {
+    this.cameraDistance = cameraDistance
     // Quantized so zooming doesn't make shadow edges crawl continuously
     const wanted = Math.min(SHADOW_RADIUS, Math.max(1.2, cameraDistance * 0.75))
     const radius = Math.min(SHADOW_RADIUS, Math.pow(1.25, Math.ceil(Math.log(wanted) / Math.log(1.25))))

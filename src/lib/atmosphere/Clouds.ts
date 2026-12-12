@@ -133,6 +133,13 @@ export class Clouds {
     this.layers.push({ mesh, speed })
   }
 
+  private static _white = new Color(1, 1, 1)
+  private static _storm = new Color('#8d929c')
+  /** 0 = fluffy white, 1 = heavy grey rain clouds */
+  setOvercast(amount: number) {
+    this.material.color.copy(Clouds._white).lerp(Clouds._storm, Math.min(1, Math.max(0, amount)))
+  }
+
   /** Night tint keeps clouds readable (soft blue) instead of pitch black */
   setAmbientTint(color: Color, strength: number) {
     this.material.emissive.copy(color)

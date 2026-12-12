@@ -28,6 +28,12 @@ import { LightObject } from './LightObject'
 import { setupLightHouseBeam } from './object/LightHouseBeam'
 import { CameraRig } from './cameraRig'
 import SpatialSound from './SpatialSounds'
+import { Weather, WeatherKind } from './atmosphere/Weather'
+import { ShootingStars } from './atmosphere/ShootingStars'
+import { Airship } from './object/Airship'
+import { IslandLife } from './life/IslandLife'
+import { Walker } from './Walker'
+import { weatherOverride } from './utils/featureFlags'
 
 /***
  * =============================
@@ -81,6 +87,27 @@ folder2
   })
 folder2.open()
 
+/** Debug controls for weather and island events (lil-gui, hidden by default) */
+const lifeFolder = gui.addFolder('Island life')
+const lifeParameters = {
+  weather: (weatherOverride ?? 'auto') as WeatherKind | 'auto',
+  shootingStar: () => World.instance.shootingStars.launch(World.instance.camera),
+  airship: () => World.instance.airship.launch(),
+  birthday: () => {
+    const walker = Walker.focusedWalker ?? Walker.walkers[Math.floor(Math.random() * Walker.walkers.length)]
+    if (walker) World.instance.life.celebrate(walker)
+  }
+}
+lifeFolder
+  .add(lifeParameters, 'weather', ['auto', 'clear', 'rain', 'snow', 'fog'])
+  .name('Weather')
+  .onChange((value: WeatherKind | 'auto') => {
+    World.instance.weather.force(value === 'auto' ? null : value)
+  })
+lifeFolder.add(lifeParameters, 'shootingStar').name('Shooting star')
+lifeFolder.add(lifeParameters, 'airship').name('Send the airship')
+lifeFolder.add(lifeParameters, 'birthday').name('Birthday party (focused or random)')
+
 
 export class World {
   static instance: World = null!
@@ -97,6 +124,10 @@ export class World {
   meshesExcludingIsland: Mesh[] = []
   lightObjects: LightObject[] = []
   cameraRig: CameraRig
+  weather: Weather
+  shootingStars: ShootingStars
+  airship: Airship
+  life: IslandLife
   debugGrid: GridHelper = null!
   innerBoundingBoxHelper: Box3Helper = null!
   constructor(
@@ -123,6 +154,17 @@ export class World {
 
     this.dayNightCycle = new DayNightCycle(this.scene, this.camera)
     this.cameraRig = new CameraRig(this.camera, this.controls)
+
+    this.weather = new Weather(this.scene, SpatialSound.listener, weatherOverride)
+    this.dayNightCycle.weather = this.weather.influence
+    this.shootingStars = new ShootingStars()
+    this.scene.add(this.shootingStars.mesh)
+    this.airship = new Airship()
+    this.scene.add(this.airship.group)
+    this.life = new IslandLife(this, this.weather)
+    this.shootingStars.onStar = (direction) => this.life.onShootingStar(direction)
+    this.airship.onDeparture = () => this.life.onAirshipDeparture()
+
     this.renderGrid()
 
     World.instance = this
@@ -455,6 +497,14 @@ export class World {
 
   public update = (delta: number) => {
     if (worldParameters.paused) return
+    // Weather first: it tints the sky the day/night cycle is about to apply
+    this.weather.update(
+      delta,
+      this.controls.target,
+      this.camera.position.distanceTo(this.controls.target),
+      this.dayNightCycle.pixelRatio,
+      window.innerHeight
+    )
     if (this.dayNightCycle) {
       this.dayNightCycle.update(delta)
       worldParameters.worldTime = parseFloat(
@@ -467,7 +517,8 @@ export class World {
     })
 
     if (this.lightHouseBeam) {
-      const intensity = this.dayNightCycle.nightFactor
+      // The lighthouse also guides through fog and rain
+      const intensity = this.dayNightCycle.lampFactor
       this.lightHouseBeam.light.intensity = intensity * 5
       this.lightHouseBeam.mesh.material.uniforms.intensityModifier.value =
         intensity * 0.8
@@ -497,6 +548,11 @@ export class World {
       this.lightHouseBeam.mesh.lookAt(target.position)
       this.lightHouseBeam.spotlightHelper.update()
     }
+
+    this.shootingStars.update(delta, this.camera, this.dayNightCycle.starVisibility)
+    this.airship.update(delta, this.dayNightCycle.lampFactor)
+    if (this.airship.active) this.life.onAirshipNearby(this.airship.position)
+    this.life.update(delta, window.innerHeight, this.dayNightCycle.pixelRatio)
 
     if(this.spatialSounds.fireFliesSounds && !this.spatialSounds.fireFliesSounds.isTransitioning){
       if(!this.dayNightCycle.isDay){

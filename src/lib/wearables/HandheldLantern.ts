@@ -26,6 +26,9 @@ export class HandheldLantern {
     static glowOffset = new Vector3()
     static _glowPosition = new Vector3()
     instanceIndex = 0
+    /** Put away (sitting by the campfire): drawn at zero scale, no halo */
+    hidden = false
+    static _hiddenMatrix = new Matrix4().makeScale(0, 0, 0)
     position:Vector3 = new Vector3(0, 0, 0)
     rotation:Vector3 = new Vector3(0, 0, 0)
 
@@ -231,11 +234,13 @@ export class HandheldLantern {
 
         this._tmpObject.updateMatrixWorld()
 
-        this.root.setMatrixAt(this.instanceIndex, this._tmpObject.matrixWorld)
+        this.root.setMatrixAt(this.instanceIndex, this.hidden ? HandheldLantern._hiddenMatrix : this._tmpObject.matrixWorld)
 
         const glow = HandheldLantern.glow
         if (glow) {
             const p = HandheldLantern._glowPosition.copy(HandheldLantern.glowOffset).applyMatrix4(this._tmpObject.matrixWorld)
+            // Far below the island, out of sight
+            if (this.hidden) p.set(0, -1000, 0)
             const attribute = glow.geometry.getAttribute('position') as BufferAttribute
             attribute.setXYZ(this.instanceIndex, p.x, p.y, p.z)
             attribute.needsUpdate = true
@@ -243,8 +248,9 @@ export class HandheldLantern {
         }
     }
 
+    /** Lanterns come out at night, and by day in fog or heavy rain */
     get isNight(){
-        return !this.walker.world.dayNightCycle.isDay
+        return this.walker.world.dayNightCycle.lampsOn
     }
 
     update(matricesUpToDate = false){
@@ -254,7 +260,7 @@ export class HandheldLantern {
 
             const glow = HandheldLantern.glow
             if (glow) {
-                const night = this.walker.world.dayNightCycle.nightFactor
+                const night = this.walker.world.dayNightCycle.lampFactor
                 glow.material.opacity = 0.85 * night
                 glow.visible = this.isNight && night > 0.05
             }

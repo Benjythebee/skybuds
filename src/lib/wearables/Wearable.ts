@@ -9,6 +9,9 @@ export class Wearable{
     static roots:Record<WearableID,InstancedMesh> = {} as any // Cache the loaded objects
     root:InstancedMesh = null!
     instanceIndex = 0
+    /** Temporarily taken off (e.g. a party hat replaces the hat): drawn at zero scale */
+    hidden = false
+    static _hiddenMatrix = new Matrix4().makeScale(0, 0, 0)
     position:Vector3 = new Vector3(0, 0, 0)
     rotation:Vector3 = new Vector3(0, 0, 0)
     wearableData:WearableWithIndex
@@ -162,7 +165,7 @@ export class Wearable{
         this._tmpObject.updateMatrixWorld()
 
 
-        this.root.setMatrixAt(this.instanceIndex, this._tmpObject.matrixWorld)
+        this.root.setMatrixAt(this.instanceIndex, this.hidden ? Wearable._hiddenMatrix : this._tmpObject.matrixWorld)
     }
 
     update(){
