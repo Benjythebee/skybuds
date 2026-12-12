@@ -466,7 +466,7 @@ export class Walker {
     this.heldPose = null
     if (this.seat) this.dismountTo = this.seatFrom
     this.seat = null
-    // Anything queued while holding (e.g. the wave when the Skybud is clicked) plays next
+    // Anything queued while holding plays next
     this.currentStateDuration = 0
     this.currentState = CharacterState.WALKING
     Walker.animationManager.setCharacterState(this, CharacterState.WALKING, 0.6)
@@ -587,11 +587,6 @@ export class Walker {
     walker.direction.copy(direction)
 
     Walker.events.emit('walkerSelected', walker)
-    walker.addStateToQueue(
-      CharacterState.WAVING,
-      { duration: 5, loop: false },
-      true
-    )
   }
 
   static focusedWalker: Walker | null = null
