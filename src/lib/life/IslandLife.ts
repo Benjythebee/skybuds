@@ -1,17 +1,36 @@
-import { Box3, Mesh, Vector3 } from 'three'
+import { Box3, Mesh, MeshStandardMaterial, Raycaster, Vector2, Vector3 } from 'three'
 import { CharacterState, Walker } from '../Walker'
+import { FISHING_NIBBLE } from '../animations/proceduralClips'
 import type { World } from '../World'
 import type { Weather } from '../atmosphere/Weather'
 import { Confetti } from '../atmosphere/Confetti'
 import { PartyHat } from '../wearables/PartyHat'
+import { FishingRod } from '../wearables/FishingRod'
 import { isViewMode } from '../utils/featureFlags'
 
-/** A place one Skybud can occupy (a seat by the fire, a dry spot under a tree) */
-type Spot = { position: Vector3; facing: Vector3; taken: Walker | null }
+/**
+ * A place one Skybud can occupy (a seat by the fire, a dry spot under a tree).
+ * `position` is on the ground where it walks to; with `seat` (the top of a
+ * bench or chair) it then hops up and sits there instead of on the ground,
+ * in `pose` (default SITTING_CHAIR). Fishing spots have `water`, where the
+ * bobber lands.
+ */
+type Spot = {
+  position: Vector3
+  facing: Vector3
+  taken: Walker | null
+  seat?: Vector3
+  pose?: CharacterState
+  water?: Vector3
+}
 
 type Activity =
   | { kind: 'campfire'; spot: Spot }
   | { kind: 'shelter'; spot: Spot }
+  /** Taking a break on the bench or the swimming chair by day; timeLeft counts once seated */
+  | { kind: 'rest'; spot: Spot; timeLeft: number }
+  /** At the shore with a rod: cast, wait for a bite, reel in, again until timeLeft runs out */
+  | { kind: 'fishing'; spot: Spot; timeLeft: number; stage: 'walk' | 'cast' | 'wait' | 'catch'; timer: number }
   | { kind: 'party-host' }
   | { kind: 'party-guest' }
 
@@ -22,6 +41,8 @@ type Party = {
   phase: 'gather' | 'celebrate'
   timer: number
 }
+
+type RestPlace = 'bench' | 'lounger' | 'picnic'
 
 const TICK = 0.25
 /** Body clearance kept around props when placing spots */
@@ -40,6 +61,8 @@ const FIRESIDE_CHATTER = ['So cozy', 'Mmm, marshmallows', 'Nice fire!', 'Look at
 const RAIN_JOY = ['Splish splash!', 'I love rain!', 'Wheee!', 'Puddles!']
 const SNOW_JOY = ['Snow!', 'Brrr!', 'Caught one!', '❄']
 const STAR_WOW = ['Ooh!', 'Make a wish!', 'Did you see that?', 'Wow!']
+const FISH_CAUGHT = ['Caught one!', 'A big one!', 'Fish!', '🐟', 'Dinner!']
+const FISH_MISSED = ['It got away...', 'Aww', 'Next time!']
 const BIRTHDAY_WISHES = ['Happy birthday!', 'Hip hip hooray!', 'Happy mintday!', '🎉', 'Cake time!']
 
 /**
@@ -54,13 +77,25 @@ export class IslandLife {
   readonly confetti = new Confetti()
   private activities = new Map<Walker, Activity>()
   private campfireSeats: Spot[] = []
+  /** On the bench and the stools by the fire: taken first */
+  private fireSeats: Spot[] = []
+  /** The swimming chairs, for lounging in the sun */
+  private loungers: Spot[] = []
+  /** On the picnic blanket (sitting on the ground) */
+  private picnicSpots: Spot[] = []
+  /** On the beach, facing the water */
+  private fishingSpots: Spot[] = []
+  private fishingTimer = 20
   private shelterSpots: Spot[] = []
   private campfireCenter: Vector3 | null = null
   private spotsReady = false
+  /** Inside a prop's footprint (set up with the spots) */
+  private blocked: (p: Vector3) => boolean = () => false
   private timer = 0
   private night = false
   private raining = false
   private refillTimer = 0
+  private restTimer = 10
   /** Walkers that couldn't reach a spot: they don't try again this night / shower */
   private gaveUp = new Set<Walker>()
   private rainLovers = new Set<Walker>()
@@ -85,7 +120,19 @@ export class IslandLife {
     const solids: Box3[] = []
     const vegetation: { mesh: Mesh; box: Box3; center: Vector3 }[] = []
     let fire: Box3 | null = null
+    let bench: Mesh | null = null
+    const loungers: Mesh[] = []
+    const stools: Mesh[] = []
+    let blanket: Mesh | null = null
     for (const mesh of world.meshesExcludingIsland) {
+      if (mesh.name === 'M_Bench') bench = mesh
+      if (/^M_Swimming/.test(mesh.name)) loungers.push(mesh)
+      if (/^M_Stool/.test(mesh.name)) stools.push(mesh)
+      // Flat on the ground: sat on, not in the way
+      if (mesh.name === 'M_Picnic_Blanket') {
+        blanket = mesh
+        continue
+      }
       const box = new Box3().setFromObject(mesh)
       if (/^M_(Tree|Bamboo|Umbrella)/.test(mesh.name)) {
         vegetation.push({ mesh, box, center: box.getCenter(new Vector3()) })
@@ -99,6 +146,7 @@ export class IslandLife {
       // Trunks (and the umbrella pole) are in the middle of their bounds
       return vegetation.some((v) => v.mesh !== skip && Math.hypot(p.x - v.center.x, p.z - v.center.z) < 0.09)
     }
+    this.blocked = (p: Vector3) => blocked(p)
     const onGround = (p: Vector3) => {
       const y = world.getGroundHeight(p.x, p.z)
       if (y === null) return false
@@ -120,6 +168,11 @@ export class IslandLife {
           this.campfireSeats.push({ position: p, facing: center, taken: null })
         }
       }
+      if (bench) this.fireSeats = this.seatsOnBench(bench, center, onGround)
+      for (const stool of stools) {
+        const spot = this.seatOnStool(stool, center, onGround)
+        if (spot) this.fireSeats.push(spot)
+      }
     }
 
     for (const v of vegetation) {
@@ -135,7 +188,182 @@ export class IslandLife {
         this.shelterSpots.push({ position: p, facing, taken: null })
       }
     }
+
+    for (const lounger of loungers) {
+      const spot = this.loungerSpot(lounger, onGround, blocked)
+      if (spot) this.loungers.push(spot)
+    }
+    if (blanket) this.picnicSpots = this.spotsOnBlanket(blanket, onGround)
+    this.fishingSpots = this.findFishingSpots(onGround, blocked)
     this.spotsReady = true
+  }
+
+  /** On top of a stool, facing the fire; walked up to from the fire side */
+  private seatOnStool(stool: Mesh, fire: Vector3, onGround: (p: Vector3) => boolean): Spot | null {
+    const box = new Box3().setFromObject(stool)
+    const seat = box.getCenter(new Vector3()).setY(box.max.y)
+    const toFire = fire.clone().sub(seat).setY(0).normalize()
+    const position = seat.clone().addScaledVector(toFire, (box.max.x - box.min.x) / 2 + 0.06)
+    if (!onGround(position)) return null
+    return { position, facing: fire, taken: null, seat }
+  }
+
+  /** Two places on the blanket, either side of the middle, facing each other */
+  private spotsOnBlanket(blanket: Mesh, onGround: (p: Vector3) => boolean): Spot[] {
+    blanket.geometry.computeBoundingBox()
+    const { min, max } = blanket.geometry.boundingBox!
+    const center = new Vector3().applyMatrix4(blanket.matrixWorld)
+    const spots: Spot[] = []
+    for (const side of [-1, 1]) {
+      const position = new Vector3(side * (max.x - min.x) * 0.36, 0, 0).applyMatrix4(blanket.matrixWorld)
+      if (!onGround(position)) continue
+      spots.push({ position, facing: center.clone(), taken: null, pose: CharacterState.SITTING })
+    }
+    return spots
+  }
+
+  /**
+   * The swimming chair: lying with the back against the higher end, legs
+   * toward the other. Reached from whichever side is free.
+   */
+  private loungerSpot(chair: Mesh, onGround: (p: Vector3) => boolean, blocked: (p: Vector3) => boolean): Spot | null {
+    const box = new Box3().setFromObject(chair)
+    const center = box.getCenter(new Vector3())
+    const size = box.getSize(new Vector3())
+    // Long horizontal axis, and the chair's height along it (raycasts from above)
+    const axis = size.x > size.z ? new Vector3(1, 0, 0) : new Vector3(0, 0, 1)
+    const length = Math.max(size.x, size.z)
+    const ray = new Raycaster()
+    const topAt = (along: number) => {
+      const p = center.clone().addScaledVector(axis, along)
+      ray.set(p.setY(box.max.y + 1), new Vector3(0, -1, 0))
+      return ray.intersectObject(chair, false)[0]?.point.y ?? null
+    }
+    let backEnd = 0
+    let backTop = -Infinity
+    for (const end of [-1, 1]) {
+      for (let f = 0.25; f <= 0.5; f += 0.05) {
+        const y = topAt(end * f * length)
+        if (y !== null && y > backTop) {
+          backTop = y
+          backEnd = end
+        }
+      }
+    }
+    if (!backEnd) return null
+    // Hips just in front of the backrest, facing the foot end
+    const seatAlong = backEnd * 0.15 * length
+    const seatY = topAt(seatAlong) ?? topAt(0)
+    if (seatY === null) return null
+    const seat = center.clone().addScaledVector(axis, seatAlong).setY(seatY)
+    const facing = center.clone().addScaledVector(axis, -backEnd * length)
+    // Walk up beside it (from the backrest toward the feet), else at the foot end
+    const side = new Vector3(axis.z, 0, axis.x)
+    const across = (axis.x ? size.z : size.x) / 2 + 0.08
+    const approaches: Vector3[] = []
+    for (const along of [seatAlong, 0, -backEnd * 0.3 * length]) {
+      for (const s of [1, -1]) {
+        approaches.push(center.clone().addScaledVector(axis, along).addScaledVector(side, s * across))
+      }
+    }
+    approaches.push(center.clone().addScaledVector(axis, -backEnd * (length / 2 + 0.08)))
+    const position = approaches.find((p) => onGround(p) && !blocked(p))
+    return position ? { position, facing, taken: null, seat, pose: CharacterState.LOUNGING } : null
+  }
+
+  /**
+   * Spots on the beach right before the water, all around the island. The
+   * water is the blue part of the island's texture: march outward from the
+   * middle until the ground under a point is water-colored.
+   */
+  private findFishingSpots(onGround: (p: Vector3) => boolean, blocked: (p: Vector3) => boolean) {
+    const base = this.world.baseMesh
+    const texture = (base.material as MeshStandardMaterial).map
+    const image = texture?.image as CanvasImageSource & { width: number; height: number }
+    if (!texture || !image?.width) return []
+    const canvas = document.createElement('canvas')
+    canvas.width = image.width
+    canvas.height = image.height
+    const context = canvas.getContext('2d', { willReadFrequently: true })
+    if (!context) return []
+    context.drawImage(image, 0, 0)
+    const pixels = context.getImageData(0, 0, image.width, image.height).data
+
+    const ray = new Raycaster()
+    const down = new Vector3(0, -1, 0)
+    const from = new Vector3()
+    const uv = new Vector2()
+    const isWater = (x: number, z: number) => {
+      ray.set(from.set(x, 50, z), down)
+      const hit = ray.intersectObject(base, false)[0]
+      if (!hit?.uv) return null
+      texture.transformUv(uv.copy(hit.uv))
+      const px = Math.min(image.width - 1, Math.floor(uv.x * image.width))
+      const py = Math.min(image.height - 1, Math.floor(uv.y * image.height))
+      const i = (py * image.width + px) * 4
+      const [r, g, b] = [pixels[i], pixels[i + 1], pixels[i + 2]]
+      return b > r + 40 && g > r + 30
+    }
+
+    const bounds = this.world.innerBoundingBox
+    const center = bounds.getCenter(new Vector3())
+    const maxRadius = bounds.getSize(new Vector3()).length() / 2 + 3
+    const spots: Spot[] = []
+    const DIRECTIONS = 48
+    for (let d = 0; d < DIRECTIONS; d++) {
+      const a = (d / DIRECTIONS) * Math.PI * 2
+      const dx = Math.cos(a)
+      const dz = Math.sin(a)
+      // Coarse march to the first water, then refine the shore line
+      let land = -1
+      let water = -1
+      for (let r = 1; r < maxRadius; r += 0.2) {
+        const w = isWater(center.x + dx * r, center.z + dz * r)
+        if (w === null) break
+        if (w) {
+          water = r
+          break
+        }
+        land = r
+      }
+      if (land < 0 || water < 0) continue
+      while (water - land > 0.02) {
+        const mid = (land + water) / 2
+        if (isWater(center.x + dx * mid, center.z + dz * mid)) water = mid
+        else land = mid
+      }
+      const position = new Vector3(center.x + dx * (land - 0.06), 0, center.z + dz * (land - 0.06))
+      const target = new Vector3(center.x + dx * (water + 0.32), 0, center.z + dz * (water + 0.32))
+      if (!isWater(target.x, target.z)) continue
+      if (!onGround(position) || !onGround(target) || blocked(position)) continue
+      if (spots.some((s) => s.position.distanceTo(position) < 0.7)) continue
+      spots.push({ position, facing: target, taken: null, water: target })
+    }
+    return spots
+  }
+
+  /**
+   * Three seats along the bench, facing the fire. The bench model is long
+   * along its local Z; the Skybud walks up to the front edge, then hops on.
+   */
+  private seatsOnBench(bench: Mesh, facing: Vector3, onGround: (p: Vector3) => boolean) {
+    const geometry = bench.geometry
+    if (!geometry.boundingBox) geometry.computeBoundingBox()
+    const { min, max } = geometry.boundingBox!
+    bench.updateWorldMatrix(true, false)
+    const toWorld = (x: number, y: number, z: number) => new Vector3(x, y, z).applyMatrix4(bench.matrixWorld)
+    // The long side closer to the fire is the front
+    const front = toWorld(max.x, 0, 0).distanceTo(facing) < toWorld(min.x, 0, 0).distanceTo(facing) ? max.x : min.x
+    const seats: Spot[] = []
+    for (const f of [-0.55, 0, 0.55]) {
+      const z = ((min.z + max.z) / 2) + f * ((max.z - min.z) / 2)
+      const seat = toWorld((min.x + max.x) / 2, max.y, z)
+      // A step in front of the edge, on the ground
+      const position = toWorld(front * 2.2, 0, z)
+      if (!onGround(position)) continue
+      seats.push({ position, facing, taken: null, seat })
+    }
+    return seats
   }
 
   /** Walkers that routines may use (not being edited, not posing for a screenshot) */
@@ -154,7 +382,11 @@ export class IslandLife {
     const activity = this.activities.get(walker)
     if (!activity) return
     this.activities.delete(walker)
-    if (activity.kind === 'campfire' || activity.kind === 'shelter') activity.spot.taken = null
+    if ('spot' in activity) activity.spot.taken = null
+    if (activity.kind === 'fishing') {
+      walker.fishingRod?.dispose()
+      walker.fishingRod = null
+    }
     if (!walker.object) return
     walker.cancelGoal()
     walker.releasePose()
@@ -170,8 +402,10 @@ export class IslandLife {
   private sendTo(walker: Walker, activity: Activity & { spot: Spot }, pose: CharacterState, onArrive?: () => void) {
     activity.spot.taken = walker
     this.activities.set(walker, activity)
-    walker.goTo(activity.spot.position, {
-      radius: 0.05,
+    const { spot } = activity
+    walker.goTo(spot.position, {
+      // Close enough to hop onto a seat (the bench itself is in the way)
+      radius: spot.seat ? 0.08 : 0.05,
       onDone: (arrived) => {
         if (this.activities.get(walker) !== activity) return
         if (!arrived) {
@@ -179,10 +413,49 @@ export class IslandLife {
           this.endActivity(walker)
           return
         }
+        // Someone got there first (a Skybud still on it, a party guest...)
+        if (this.occupied(spot, walker)) {
+          this.endActivity(walker)
+          return
+        }
         walker.speedFactor = 1
-        walker.holdPose(pose, activity.spot.facing)
+        if (spot.seat) walker.holdPose(spot.pose ?? CharacterState.SITTING_CHAIR, spot.facing, spot.seat)
+        else walker.holdPose(spot.pose ?? pose, spot.facing)
         onArrive?.()
       }
+    })
+  }
+
+  /** All the seats (bench, stools, loungers, blanket), for keeping other things off them */
+  private get seats() {
+    return [...this.fireSeats, ...this.loungers, ...this.picnicSpots]
+  }
+
+  /**
+   * Someone other than `except` is physically on the spot: sitting on its
+   * seat, or holding a pose where it stands. Spots are reserved (`taken`)
+   * when a Skybud is sent there, but a Skybud can also still be on a seat it
+   * no longer holds (hopping down, frozen while paused...), so seats are
+   * checked for real before anyone is sent to or settles on one.
+   */
+  private occupied(spot: Spot, except: Walker | null = spot.taken) {
+    const at = spot.seat ?? spot.position
+    for (const walker of Walker.walkers) {
+      if (walker === except || !walker.object) continue
+      const seat = walker.seatedAt
+      if (seat && Math.hypot(seat.x - at.x, seat.z - at.z) < 0.07) return true
+      if (!walker.heldPose && !walker.paused) continue
+      const p = walker.object.position
+      if (Math.hypot(p.x - at.x, p.z - at.z) < 0.07) return true
+    }
+    return false
+  }
+
+  /** Too close to a seat to stand there (it's in the way, or someone may sit down) */
+  private nearSeat(p: Vector3) {
+    return this.seats.some((s) => {
+      const at = s.seat ?? s.position
+      return Math.hypot(at.x - p.x, at.z - p.z) < 0.15
     })
   }
 
@@ -190,7 +463,7 @@ export class IslandLife {
     let best: Spot | null = null
     let bestDistance = Infinity
     for (const spot of spots) {
-      if (spot.taken) continue
+      if (spot.taken || this.occupied(spot, null)) continue
       const d = spot.position.distanceToSquared(from)
       if (d < bestDistance) {
         bestDistance = d
@@ -224,6 +497,8 @@ export class IslandLife {
     this.updateWeatherMood()
     this.updateRain(dt)
     this.updateCampfire(dt)
+    this.updateRests(dt)
+    this.updateFishing(dt)
     this.updateBirthdays(dt)
   }
 
@@ -320,7 +595,8 @@ export class IslandLife {
     if (this.refillTimer <= 0) {
       this.refillTimer = 6
       const goers = Math.ceil(Walker.walkers.length * 0.4)
-      let missing = Math.min(goers - seated.length, this.campfireSeats.filter((s) => !s.taken).length)
+      const free = (spots: Spot[]) => spots.filter((s) => !s.taken).length
+      let missing = Math.min(goers - seated.length, free(this.campfireSeats) + free(this.fireSeats))
       if (missing > 0) {
         // Lazy ones first, but not from the far end of the island (the night is short)
         const center = this.campfireCenter!
@@ -330,7 +606,9 @@ export class IslandLife {
           .sort((a, b) => score(b) - score(a))
         for (const walker of candidates) {
           if (missing <= 0) break
-          const spot = this.nearestFreeSpot(this.campfireSeats, walker.object.position)
+          const spot =
+            this.nearestFreeSpot(this.fireSeats, walker.object.position) ??
+            this.nearestFreeSpot(this.campfireSeats, walker.object.position)
           if (!spot) break
           missing--
           this.sendTo(walker, { kind: 'campfire', spot }, CharacterState.SITTING, () => {
@@ -344,10 +622,128 @@ export class IslandLife {
 
     // Fireside chatter
     if (Math.random() < dt * 0.12) {
-      const sitting = seated.map(([w]) => w).filter((w) => w.heldPose === CharacterState.SITTING)
+      const sitting = seated.map(([w]) => w).filter((w) => w.heldPose === CharacterState.SITTING || w.heldPose === CharacterState.SITTING_CHAIR)
       const walker = pick(sitting)
       if (walker) walker.say(walker.walkerInfo.talkative ? pick(FIRESIDE_CHATTER) : 'zzz', 3)
     }
+  }
+
+  /** Sunny enough to lie in the sun */
+  private get sunny() {
+    const w = this.weather
+    return !this.night && w.rainAmount < 0.1 && w.snowAmount < 0.1 && w.fogAmount < 0.3
+  }
+
+  /** By day, now and then a lazy Skybud goes and sits on the bench (or lounges on the swimming chair) for a while */
+  private updateRests(dt: number) {
+    const busy = this.night || this.raining
+    for (const [walker, activity] of [...this.activities]) {
+      if (activity.kind !== 'rest') continue
+      if (walker.heldPose) activity.timeLeft -= dt
+      if (activity.timeLeft <= 0 || busy) this.endActivity(walker)
+    }
+    if (busy || this.party) return
+    this.restTimer -= dt
+    if (this.restTimer > 0) return
+    this.restTimer = 15 + Math.random() * 25
+    // Lounging and picnics are for sunny days; the seats by the fire any day
+    const roll = Math.random()
+    const where: RestPlace = this.sunny && roll < 0.4 ? 'lounger' : this.sunny && roll < 0.7 ? 'picnic' : 'bench'
+    const free = this.nearestFreeSpot(this.restSpots(where), this.campfireCenter ?? new Vector3())
+    if (!free) return
+    // The laziest of those not too far away
+    const score = (w: Walker) => w.walkerInfo.laziness * 2 - w.object.position.distanceTo(free.position) / 4
+    const candidates = Walker.walkers
+      .filter((w) => this.isFree(w) && w.isAvailable)
+      .sort((a, b) => score(b) - score(a))
+      .slice(0, 3)
+    const walker = pick(candidates)
+    if (!walker || !this.rest(walker, where)) return
+    // A picnic is better with a friend
+    if (where === 'picnic') {
+      const friend = pick(candidates.filter((w) => w !== walker))
+      if (friend) this.rest(friend, 'picnic')
+    }
+  }
+
+  private restSpots(where: RestPlace) {
+    return where === 'bench' ? this.fireSeats : where === 'lounger' ? this.loungers : this.picnicSpots
+  }
+
+  /**
+   * Sends a Skybud to sit by the fire (bench or stool), lounge on a swimming
+   * chair or sit on the picnic blanket, for `seconds` (by day)
+   */
+  rest(walker: Walker, where: RestPlace, seconds = 20 + Math.random() * 25) {
+    const spot = this.nearestFreeSpot(this.restSpots(where), walker.object.position)
+    if (!spot || !this.eligible(walker)) return false
+    this.endActivity(walker)
+    this.sendTo(walker, { kind: 'rest', spot, timeLeft: seconds }, CharacterState.SITTING_CHAIR)
+    return true
+  }
+
+  /** By day, a Skybud or two head to the beach with a fishing rod */
+  private updateFishing(dt: number) {
+    const busy = this.night || this.raining
+    for (const [walker, activity] of [...this.activities]) {
+      if (activity.kind !== 'fishing') continue
+      if (busy) {
+        this.endActivity(walker)
+        continue
+      }
+      if (activity.stage === 'walk') continue
+      activity.timer -= dt
+      activity.timeLeft -= dt
+      if (activity.timer > 0) continue
+      const rod = walker.fishingRod
+      const facing = activity.spot.facing
+      if (activity.stage === 'cast') {
+        // Reel in right after one of the clip's nibbles (one every 6 s)
+        activity.stage = 'wait'
+        activity.timer = 6 * (1 + Math.floor(Math.random() * 3)) + 6 * FISHING_NIBBLE + 0.2
+        walker.holdPose(CharacterState.FISHING, facing)
+      } else if (activity.stage === 'wait') {
+        const caught = Math.random() < 0.7
+        if (rod) rod.hooked = caught
+        activity.stage = 'catch'
+        activity.timer = 3
+        walker.holdPose(CharacterState.FISHING_CATCH, facing)
+        setTimeout(() => {
+          if (this.activities.get(walker) === activity) walker.say(pick(caught ? FISH_CAUGHT : FISH_MISSED), 2.5)
+        }, 700)
+      } else if (activity.timeLeft > 8) {
+        activity.stage = 'cast'
+        activity.timer = 1.6
+        if (rod) rod.hooked = false
+        walker.holdPose(CharacterState.FISHING_CAST, facing)
+      } else {
+        this.endActivity(walker)
+      }
+    }
+    if (busy || this.party) return
+    this.fishingTimer -= dt
+    if (this.fishingTimer > 0) return
+    this.fishingTimer = 25 + Math.random() * 30
+    const fishing = [...this.activities.values()].filter((a) => a.kind === 'fishing').length
+    if (fishing >= 2) return
+    const walker = pick(Walker.walkers.filter((w) => this.isFree(w) && w.isAvailable))
+    if (walker) this.goFishing(walker)
+  }
+
+  /** Sends a Skybud to the nearest free spot on the beach with a fishing rod */
+  goFishing(walker: Walker, seconds = 50 + Math.random() * 50) {
+    const spot = this.nearestFreeSpot(this.fishingSpots, walker.object.position)
+    if (!spot?.water || !this.eligible(walker)) return false
+    this.endActivity(walker)
+    const activity: Activity & { kind: 'fishing' } = { kind: 'fishing', spot, timeLeft: seconds, stage: 'walk', timer: 0 }
+    this.sendTo(walker, activity, CharacterState.FISHING_CAST, () => {
+      activity.stage = 'cast'
+      activity.timer = 1.6
+    })
+    // Carries the rod (lantern put away) on the way there
+    walker.fishingRod = new FishingRod(walker, spot.water)
+    walker.handheldLantern.hidden = true
+    return true
   }
 
   /** Mint anniversary (or forced for testing) */
@@ -420,7 +816,8 @@ export class IslandLife {
     guests.forEach((guest, i) => {
       const a = start + (i / guests.length) * Math.PI * 2
       const spot = new Vector3(center.x + Math.cos(a) * 0.32, center.y, center.z + Math.sin(a) * 0.32)
-      if (this.world.getGroundHeight(spot.x, spot.z) === null) return
+      // On walkable ground, not inside a prop or on top of a seat
+      if (this.world.getGroundHeight(spot.x, spot.z) === null || this.blocked(spot) || this.nearSeat(spot)) return
       const activity: Activity = { kind: 'party-guest' }
       this.activities.set(guest, activity)
       party.guests.add(guest)

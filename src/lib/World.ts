@@ -34,6 +34,7 @@ import { Airship } from './object/Airship'
 import { IslandLife } from './life/IslandLife'
 import { Walker } from './Walker'
 import { weatherOverride } from './utils/featureFlags'
+import { addIslandProps } from './object/IslandProps'
 
 /***
  * =============================
@@ -96,6 +97,16 @@ const lifeParameters = {
   birthday: () => {
     const walker = Walker.focusedWalker ?? Walker.walkers[Math.floor(Math.random() * Walker.walkers.length)]
     if (walker) World.instance.life.celebrate(walker)
+  },
+  bench: () => lifeParameters.withSomeone((w) => World.instance.life.rest(w, 'bench', 60)),
+  lounge: () => lifeParameters.withSomeone((w) => World.instance.life.rest(w, 'lounger', 60)),
+  picnic: () => lifeParameters.withSomeone((w) => World.instance.life.rest(w, 'picnic', 60)),
+  fishing: () => lifeParameters.withSomeone((w) => World.instance.life.goFishing(w, 90)),
+  /** A random Skybud that isn't the focused one */
+  withSomeone: (action: (walker: Walker) => void) => {
+    const others = Walker.walkers.filter((w) => w !== Walker.focusedWalker)
+    const walker = others[Math.floor(Math.random() * others.length)]
+    if (walker) action(walker)
   }
 }
 lifeFolder
@@ -107,6 +118,10 @@ lifeFolder
 lifeFolder.add(lifeParameters, 'shootingStar').name('Shooting star')
 lifeFolder.add(lifeParameters, 'airship').name('Send the airship')
 lifeFolder.add(lifeParameters, 'birthday').name('Birthday party (focused or random)')
+lifeFolder.add(lifeParameters, 'bench').name('Sit someone on the bench')
+lifeFolder.add(lifeParameters, 'lounge').name('Lounge on a swimming chair')
+lifeFolder.add(lifeParameters, 'picnic').name('Have a picnic')
+lifeFolder.add(lifeParameters, 'fishing').name('Go fishing')
 
 
 export class World {
@@ -374,6 +389,10 @@ export class World {
     // (This used to subtract 4 from max.y to make up for the island's world
     // matrix not being computed yet; it is now, see above.)
     this.innerBoundingBox = new Box3().setFromPoints([min, max])
+
+    // Stools, a beach lounger and parasol, a picnic blanket (lib/object/IslandProps.ts).
+    // After the bounds: placing them reads the ground height.
+    addIslandProps(this)
     /**
      * Add debug helper for the bounding box
      */

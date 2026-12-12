@@ -1,6 +1,7 @@
 import { AnimationAction, AnimationClip, AnimationMixer, LoopOnce, LoopRepeat } from "three";
 import { CharacterState, Walker } from "./Walker";
 import { GLTF } from "three/examples/jsm/Addons.js";
+import { buildProceduralClip, PROCEDURAL_CLIPS, ProceduralClipDefinition } from "./animations/proceduralClips";
 
 const excludedBones = new Set(['Armature',
    'mixamorigLeftHandThumb1', 'mixamorigLeftHandThumb2', 'mixamorigLeftHandThumb3',
@@ -30,6 +31,9 @@ interface CharacterData {
 export class AnimationManager {
 
     private animations: Map<CharacterState, AnimationClip> = new Map();
+    /** States whose clip plays once and holds its last frame */
+    private playOnce = new Set<CharacterState>();
+    private gltf: GLTF | null = null;
     public characterDataMap: Map<Walker, CharacterData> = new Map();
     constructor(){
 
@@ -67,6 +71,59 @@ export class AnimationManager {
               }
             }
           });
+
+        // Clips built in code (lib/animations/proceduralClips.ts)
+        this.gltf = gltf;
+        for (const definition of PROCEDURAL_CLIPS) this.setProceduralClip(definition);
+    }
+
+    private setProceduralClip(definition: ProceduralClipDefinition) {
+        const state = Object.values(CharacterState).find((s) => s === definition.name);
+        if (!state || !this.gltf) {
+          console.warn(`Procedural clip ${definition.name} has no CharacterState`);
+          return null;
+        }
+        this.animations.set(state, buildProceduralClip(definition, this.gltf.scene, this.gltf.animations));
+        if (definition.loop === false) this.playOnce.add(state);
+        else this.playOnce.delete(state);
+        return state;
+    }
+
+    /**
+     * Dev helper for tuning a procedural clip live (from the console):
+     * rebuilds it and swaps it into every walker.
+     */
+    rebuildProceduralClip(definition: ProceduralClipDefinition) {
+        const state = this.setProceduralClip(definition);
+        if (!state) return;
+        this.characterDataMap.forEach((data) => {
+          const old = data.actions.get(state);
+          const action = this.createAction(data.mixer, state);
+          if (old) {
+            old.stop();
+            data.mixer.uncacheAction(old.getClip());
+          }
+          data.actions.set(state, action);
+          if (data.currentAction === old) {
+            action.play();
+            data.currentAction = action;
+          }
+        });
+    }
+
+    private createAction(mixer: AnimationMixer, state: CharacterState) {
+        const action = mixer.clipAction(this.animations.get(state)!);
+        if (this.playOnce.has(state)) {
+          action.setLoop(LoopOnce, 1);
+          action.clampWhenFinished = true;
+        }
+        action.enabled = true;
+        return action;
+    }
+
+    /** Seconds into the walker's current clip */
+    getActionTime(walker: Walker) {
+        return this.characterDataMap.get(walker)?.currentAction?.time ?? 0;
     }
 
     updateSpeed(walker: Walker, speed: number) {
@@ -85,14 +142,13 @@ export class AnimationManager {
         const actions = new Map<CharacterState, AnimationAction>();
         let currentAction: AnimationAction | null = null;
         // Create animation actions for each animation
-        this.animations.forEach((clip, state) => {
-            const action = mixer.clipAction(clip);
+        this.animations.forEach((_clip, state) => {
+            const action = this.createAction(mixer, state);
             if(options?.speed){
                // Speed is between the amount of unit we cover in DELTA time. 
                 // 1 unit per second is the default speed. 0.5 is half speed, 2 is double speed.
                   action.setEffectiveTimeScale(options.speed*2.8);
             }
-            action.enabled = true;
             actions.set(state, action);
         });
         // Set initial state to provided value, WALKING, or first available

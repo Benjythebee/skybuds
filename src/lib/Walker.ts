@@ -32,6 +32,8 @@ import { SpeechBubble } from './SpeechBubble'
 import { HandheldLantern } from './wearables/HandheldLantern'
 import { applyRimLight } from './atmosphere/materials'
 import { PartyHat } from './wearables/PartyHat'
+import { SEAT_HEIGHT } from './animations/proceduralClips'
+import { FishingRod } from './wearables/FishingRod'
 
 const conversationalHellos = [
   'Hello!',
@@ -133,7 +135,13 @@ export enum CharacterState {
   WALKING = 'Walking',
   WALKINGWITH = "Walkingwith",
   SITTING = 'Sitting',
-  TALKING = 'Talking'
+  TALKING = 'Talking',
+  /** Built in code: lib/animations/proceduralClips.ts */
+  SITTING_CHAIR = 'SittingChair',
+  LOUNGING = 'Lounging',
+  FISHING = 'Fishing',
+  FISHING_CAST = 'FishingCast',
+  FISHING_CATCH = 'FishingCatch'
 }
 
 const states: Record<CharacterState, { duration?: number; loop: boolean }> = {
@@ -157,7 +165,12 @@ const states: Record<CharacterState, { duration?: number; loop: boolean }> = {
   [CharacterState.TALKING]: {
     duration: 1.5,
     loop: true
-  }
+  },
+  [CharacterState.SITTING_CHAIR]: { loop: true },
+  [CharacterState.LOUNGING]: { loop: true },
+  [CharacterState.FISHING]: { loop: true },
+  [CharacterState.FISHING_CAST]: { loop: false },
+  [CharacterState.FISHING_CATCH]: { loop: false }
 }
 type WalkerMetaInfo = {
   name: string
@@ -234,6 +247,8 @@ export class Walker {
   hatWearables: Record<string, Wearable> | null = null
   handheldLantern: HandheldLantern
   partyHat: PartyHat | null = null
+  /** Carried while fishing (IslandLife) */
+  fishingRod: FishingRod | null = null
 
   /**
    * Routine control, driven by IslandLife: a point to walk to, and a pose to
@@ -247,6 +262,12 @@ export class Walker {
   private avoidTime = 0
   private avoidSide = 1
   heldPose: CharacterState | null = null
+  /** While holding a seated pose: where the Skybud's bottom rests (world space) */
+  private seat: Vector3 | null = null
+  /** Where the Skybud climbed onto its seat from: it hops back down there */
+  private seatFrom: Vector3 | null = null
+  /** Set while hopping down from a seat; nothing else moves the Skybud meanwhile */
+  private dismountTo: Vector3 | null = null
   /** Multiplies the walking speed (hurrying out of the rain, trudging in snow) */
   speedFactor = 1
   static collisionMaterial = new MeshStandardMaterial({
@@ -373,26 +394,78 @@ export class Walker {
     done?.(arrived)
   }
 
-  /** Stays in a looping pose (until releasePose), optionally turning toward a point */
-  holdPose(state: CharacterState, facing?: Vector3) {
+  /**
+   * Stays in a looping pose (until releasePose), optionally turning toward a
+   * point. With `seat` (the top of a bench or chair, world space) the Skybud
+   * hops up so its bottom rests there; use it with SITTING_CHAIR.
+   */
+  holdPose(state: CharacterState, facing?: Vector3, seat?: Vector3) {
     this.cancelGoal()
     this.stateQueue.length = 0
     this.currentStateDuration = 0
     this.heldPose = state
+    if (seat) {
+      // Climbing up from the ground (not when switching poses on the same seat)
+      if (!this.seat || this.dismountTo) this.seatFrom = (this.dismountTo ?? this.object.position).clone()
+      this.dismountTo = null
+    } else if (this.seat) {
+      this.dismountTo = this.seatFrom
+    }
+    this.seat = seat ? seat.clone() : null
     if (facing) this.faceTowards(facing)
     if (this.currentState !== state) {
       this.currentState = state
       Walker.animationManager.setCharacterState(
         this,
         state,
-        state === CharacterState.SITTING ? 1.2 : 0.5
+        state === CharacterState.SITTING ||
+          state === CharacterState.SITTING_CHAIR ||
+          state === CharacterState.LOUNGING
+          ? 1.2
+          : 0.5
       )
     }
+  }
+
+  /** Where this Skybud is sitting (top of a bench or chair), if it is */
+  get seatedAt(): Vector3 | null {
+    return this.seat
+  }
+
+  /** Hops back down to where it climbed up from */
+  private stepDown(deltaTime: number) {
+    const target = this.dismountTo!
+    const p = this.object.position
+    // A hop is short: if the Skybud was moved meanwhile, just carry on from here
+    if (p.distanceToSquared(target) > 0.3 * 0.3) {
+      this.dismountTo = null
+      return
+    }
+    const k = 1 - Math.exp(-9 * deltaTime)
+    p.lerp(target, k)
+    this.updateBoundingBox()
+    if (p.distanceToSquared(target) < 0.004 * 0.004) {
+      p.copy(target)
+      this.dismountTo = null
+    }
+  }
+
+  /** Eases onto the seat: the origin goes below the seat by the pose's seat height */
+  private settleOnSeat(deltaTime: number) {
+    const seat = this.seat!
+    const k = 1 - Math.exp(-6 * deltaTime)
+    const p = this.object.position
+    p.x += (seat.x - p.x) * k
+    p.z += (seat.z - p.z) * k
+    p.y += (seat.y - SEAT_HEIGHT * this.object.scale.y - p.y) * k
+    this.updateBoundingBox()
   }
 
   releasePose() {
     if (!this.heldPose) return
     this.heldPose = null
+    if (this.seat) this.dismountTo = this.seatFrom
+    this.seat = null
     // Anything queued while holding (e.g. the wave when the Skybud is clicked) plays next
     this.currentStateDuration = 0
     this.currentState = CharacterState.WALKING
@@ -678,6 +751,7 @@ export class Walker {
       if (!walker.inView) return
       walker.handheldLantern.update(true)
       walker.partyHat?.update()
+      walker.fishingRod?.update()
     })
   }
 
@@ -721,8 +795,14 @@ export class Walker {
       this.speechBubble.followObject(this.object)
     }
     if (this.paused) return
+    if (this.dismountTo) {
+      this.stepDown(deltaTime)
+      this.turnTowardsDirection(deltaTime)
+      return
+    }
     if (this.heldPose) {
       this.turnTowardsDirection(deltaTime)
+      if (this.seat) this.settleOnSeat(deltaTime)
       return
     }
     if (
@@ -749,8 +829,10 @@ export class Walker {
     if (Walker.isDebug) this.directionHelper.setDirection(this.direction)
 
     if (groundY !== null) {
-      // Found surface point, update y position
-      newPosition.y = groundY
+      // Found surface point, update y position (hopping down from a seat
+      // over a few frames instead of snapping)
+      const above = this.object.position.y - groundY
+      newPosition.y = above > 0.003 ? groundY + above * Math.exp(-12 * deltaTime) : groundY
 
       // Update cube position
       this.object.position.copy(newPosition)
@@ -1162,6 +1244,8 @@ export class Walker {
     this.cancelGoal()
     this.partyHat?.dispose()
     this.partyHat = null
+    this.fishingRod?.dispose()
+    this.fishingRod = null
     HandheldLantern.dispose(this.handheldLantern)
     ;(this.mesh.material as MeshStandardMaterial).dispose()
 
