@@ -234,13 +234,13 @@ export class HandheldLantern {
 
         this._tmpObject.updateMatrixWorld()
 
-        this.root.setMatrixAt(this.instanceIndex, this.hidden ? HandheldLantern._hiddenMatrix : this._tmpObject.matrixWorld)
+        this.root.setMatrixAt(this.instanceIndex, this.hidden || this.walker.concealed ? HandheldLantern._hiddenMatrix : this._tmpObject.matrixWorld)
 
         const glow = HandheldLantern.glow
         if (glow) {
             const p = HandheldLantern._glowPosition.copy(HandheldLantern.glowOffset).applyMatrix4(this._tmpObject.matrixWorld)
             // Far below the island, out of sight
-            if (this.hidden) p.set(0, -1000, 0)
+            if (this.hidden || this.walker.concealed) p.set(0, -1000, 0)
             const attribute = glow.geometry.getAttribute('position') as BufferAttribute
             attribute.setXYZ(this.instanceIndex, p.x, p.y, p.z)
             attribute.needsUpdate = true

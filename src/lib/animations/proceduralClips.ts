@@ -323,5 +323,33 @@ export const PROCEDURAL_CLIPS: ProceduralClipDefinition[] = [
         }
       }
     }
+  },
+  {
+    // Looking out from the lighthouse gallery: binoculars to the eyes (the
+    // Binoculars prop follows the head), slowly scanning the horizon. The
+    // scan turns the spine and chest, so the head and arms move together
+    // and the hands stay on the binoculars.
+    name: 'Binoculars',
+    duration: 10,
+    base: 'Idle',
+    pose: (_t, p) => {
+      const scan = wave(p, 1)
+      const pause = bump(p, 0.55, 0.08)
+      return {
+        rotations: {
+          hips: [0, scan * 6, 0],
+          spine: [2 + pause * 4, scan * 14, 0],
+          chest: [wave(p, 4) * 0.8, scan * 10, 0],
+          neck: [-4 + pause * 6, 0, 0],
+          head: [-3, 0, wave(p, 2, 0.25) * 2],
+          // Hands on the barrels (solved against the barrel positions:
+          // the Idle base isn't symmetric, hence the odd numbers)
+          upper_armL: [-4, 154, 125],
+          lower_armL: [-12, 0, 65],
+          upper_armR: [162, -8, 63],
+          lower_armR: [101, 0, -94]
+        }
+      }
+    }
   }
 ]

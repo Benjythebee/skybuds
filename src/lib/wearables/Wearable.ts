@@ -165,7 +165,7 @@ export class Wearable{
         this._tmpObject.updateMatrixWorld()
 
 
-        this.root.setMatrixAt(this.instanceIndex, this.hidden ? Wearable._hiddenMatrix : this._tmpObject.matrixWorld)
+        this.root.setMatrixAt(this.instanceIndex, this.hidden || this.walker.concealed ? Wearable._hiddenMatrix : this._tmpObject.matrixWorld)
     }
 
     update(){

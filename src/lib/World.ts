@@ -102,6 +102,7 @@ const lifeParameters = {
   lounge: () => lifeParameters.withSomeone((w) => World.instance.life.rest(w, 'lounger', 60)),
   picnic: () => lifeParameters.withSomeone((w) => World.instance.life.rest(w, 'picnic', 60)),
   fishing: () => lifeParameters.withSomeone((w) => World.instance.life.goFishing(w, 90)),
+  lighthouse: () => lifeParameters.withSomeone((w) => World.instance.life.visitLighthouse(w, 2)),
   /** A random Skybud that isn't the focused one */
   withSomeone: (action: (walker: Walker) => void) => {
     const others = Walker.walkers.filter((w) => w !== Walker.focusedWalker)
@@ -122,6 +123,7 @@ lifeFolder.add(lifeParameters, 'bench').name('Sit someone on the bench')
 lifeFolder.add(lifeParameters, 'lounge').name('Lounge on a swimming chair')
 lifeFolder.add(lifeParameters, 'picnic').name('Have a picnic')
 lifeFolder.add(lifeParameters, 'fishing').name('Go fishing')
+lifeFolder.add(lifeParameters, 'lighthouse').name('Climb the lighthouse')
 
 
 export class World {

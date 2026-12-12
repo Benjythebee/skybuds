@@ -34,6 +34,7 @@ import { applyRimLight } from './atmosphere/materials'
 import { PartyHat } from './wearables/PartyHat'
 import { SEAT_HEIGHT } from './animations/proceduralClips'
 import { FishingRod } from './wearables/FishingRod'
+import { Binoculars } from './wearables/Binoculars'
 
 const conversationalHellos = [
   'Hello!',
@@ -141,7 +142,8 @@ export enum CharacterState {
   LOUNGING = 'Lounging',
   FISHING = 'Fishing',
   FISHING_CAST = 'FishingCast',
-  FISHING_CATCH = 'FishingCatch'
+  FISHING_CATCH = 'FishingCatch',
+  BINOCULARS = 'Binoculars'
 }
 
 const states: Record<CharacterState, { duration?: number; loop: boolean }> = {
@@ -170,7 +172,8 @@ const states: Record<CharacterState, { duration?: number; loop: boolean }> = {
   [CharacterState.LOUNGING]: { loop: true },
   [CharacterState.FISHING]: { loop: true },
   [CharacterState.FISHING_CAST]: { loop: false },
-  [CharacterState.FISHING_CATCH]: { loop: false }
+  [CharacterState.FISHING_CATCH]: { loop: false },
+  [CharacterState.BINOCULARS]: { loop: true }
 }
 type WalkerMetaInfo = {
   name: string
@@ -249,6 +252,11 @@ export class Walker {
   partyHat: PartyHat | null = null
   /** Carried while fishing (IslandLife) */
   fishingRod: FishingRod | null = null
+  binoculars: Binoculars | null = null
+  /** Out of sight (e.g. inside the lighthouse): not drawn, wearables included, and holding still */
+  concealed = false
+  /** Walking in a straight line to a point, ignoring obstacles and the ground (see walkStraight) */
+  private straightTo: { target: Vector3; onDone: (() => void) | null } | null = null
 
   /**
    * Routine control, driven by IslandLife: a point to walk to, and a pose to
@@ -385,6 +393,64 @@ export class Walker {
   cancelGoal() {
     this.goal = null
     this.goalDone = null
+    this.straightTo = null
+  }
+
+  /**
+   * Walks in a straight line to `target` (y included), through obstacles and
+   * off the ground: for short scripted moves the path-finding can't do, like
+   * stepping into the lighthouse door or along its gallery. Replaces any goal
+   * or held pose; `onDone` is called on arrival (not if interrupted).
+   */
+  walkStraight(target: Vector3, onDone?: () => void) {
+    this.cancelGoal()
+    this.releasePose()
+    this.dismountTo = null
+    this.stateQueue.length = 0
+    this.currentStateDuration = 0
+    this.straightTo = { target: target.clone(), onDone: onDone ?? null }
+    if (this.currentState !== CharacterState.WALKING) {
+      this.currentState = CharacterState.WALKING
+      Walker.animationManager.setCharacterState(this, CharacterState.WALKING, 0.4)
+    }
+  }
+
+  private stepStraight(deltaTime: number) {
+    const { target } = this.straightTo!
+    const p = this.object.position
+    const dx = target.x - p.x
+    const dz = target.z - p.z
+    const distance = Math.hypot(dx, dz)
+    const step = Math.max(this.speed, 0.12) * this.speedFactor * deltaTime
+    if (distance <= step) {
+      p.copy(target)
+      const done = this.straightTo!.onDone
+      this.straightTo = null
+      this.updateBoundingBox()
+      done?.()
+      return
+    }
+    p.x += (dx / distance) * step
+    p.z += (dz / distance) * step
+    p.y += (target.y - p.y) * Math.min(1, step / distance)
+    this.direction.set(dx / distance, 0, dz / distance)
+    this.turnTowardsDirection(deltaTime)
+    this.updateBoundingBox()
+  }
+
+  /** Hides the Skybud (and everything it wears) or shows it again */
+  conceal(hidden: boolean) {
+    this.concealed = hidden
+    this.object.visible = !hidden
+    if (hidden) this.clearSpeech()
+  }
+
+  /** Moves the Skybud somewhere at once (no hop down from a seat) */
+  teleport(position: Vector3) {
+    this.object.position.copy(position)
+    this.dismountTo = null
+    this.seat = null
+    this.updateBoundingBox()
   }
 
   private finishGoal(arrived: boolean) {
@@ -485,6 +551,8 @@ export class Walker {
   get isAvailable() {
     return (
       !this.paused &&
+      !this.concealed &&
+      !this.straightTo &&
       !this.heldPose &&
       this.currentState === CharacterState.WALKING &&
       this.stateQueue.length === 0
@@ -536,7 +604,7 @@ export class Walker {
 
   static showAllWalkers() {
     Walker.walkers.forEach((walker) => {
-      walker.object.visible = true
+      walker.object.visible = !walker.concealed
     })
   }
 
@@ -718,7 +786,7 @@ export class Walker {
       walker.inView = walker.isInFrustum(frustrum)
       // Off-screen Skybuds are frozen, unless they are on their way somewhere
       // (the campfire, shelter): they must still arrive
-      if (!walker.inView && !walker.goal) return
+      if (!walker.inView && !walker.goal && !walker.straightTo) return
       walker.update(deltaTime)
     })
     Walker.animationManager.characterDataMap.forEach(
@@ -749,6 +817,7 @@ export class Walker {
       walker.handheldLantern.update(true)
       walker.partyHat?.update()
       walker.fishingRod?.update()
+      walker.binoculars?.update()
     })
   }
 
@@ -791,7 +860,11 @@ export class Walker {
     if (this.speechBubble) {
       this.speechBubble.followObject(this.object)
     }
-    if (this.paused) return
+    if (this.paused || this.concealed) return
+    if (this.straightTo) {
+      this.stepStraight(deltaTime)
+      return
+    }
     if (this.dismountTo) {
       this.stepDown(deltaTime)
       this.turnTowardsDirection(deltaTime)
@@ -1243,6 +1316,8 @@ export class Walker {
     this.partyHat = null
     this.fishingRod?.dispose()
     this.fishingRod = null
+    this.binoculars?.dispose()
+    this.binoculars = null
     HandheldLantern.dispose(this.handheldLantern)
     ;(this.mesh.material as MeshStandardMaterial).dispose()
 

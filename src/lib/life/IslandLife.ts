@@ -6,6 +6,7 @@ import type { Weather } from '../atmosphere/Weather'
 import { Confetti } from '../atmosphere/Confetti'
 import { PartyHat } from '../wearables/PartyHat'
 import { FishingRod } from '../wearables/FishingRod'
+import { Binoculars } from '../wearables/Binoculars'
 
 /**
  * A place one Skybud can occupy (a seat by the fire, a dry spot under a tree).
@@ -32,6 +33,36 @@ type Activity =
   | { kind: 'fishing'; spot: Spot; timeLeft: number; stage: 'walk' | 'cast' | 'wait' | 'catch'; timer: number }
   | { kind: 'party-host' }
   | { kind: 'party-guest' }
+  /**
+   * Up the lighthouse: in through the door (out of sight while climbing),
+   * out on the gallery to look out with binoculars `looks` times (strolling
+   * round between looks), then back down and out of the door
+   */
+  | {
+      kind: 'lighthouse'
+      stage: 'walk' | 'enter' | 'climb' | 'stroll' | 'look' | 'leave' | 'descend' | 'exit'
+      timer: number
+      /** Where on the gallery (radians around the tower, 0 = +Z) */
+      angle: number
+      looks: number
+    }
+
+/** The lighthouse's door and gallery, measured from its mesh on load */
+type Lighthouse = {
+  center: Vector3
+  /** In the doorway, where a Skybud goes out of sight */
+  door: Vector3
+  /** On the step around the base of the tower, in front of the door */
+  step: Vector3
+  /** On the ground in front of the step */
+  outside: Vector3
+  /** Height of the gallery floor */
+  floorY: number
+  /** Just outside the lamp room, where a Skybud comes out onto the gallery */
+  innerRadius: number
+  /** By the railing, where it looks out from */
+  outerRadius: number
+}
 
 type Party = {
   host: Walker
@@ -62,6 +93,7 @@ const SNOW_JOY = ['Snow!', 'Brrr!', 'Caught one!', '❄']
 const STAR_WOW = ['Ooh!', 'Make a wish!', 'Did you see that?', 'Wow!']
 const FISH_CAUGHT = ['Caught one!', 'A big one!', 'Fish!', '🐟', 'Dinner!']
 const FISH_MISSED = ['It got away...', 'Aww', 'Next time!']
+const LOOKOUT_WOW = ['Land ho!', 'I can see the whole island!', 'Is that a whale?', 'So high up!', 'What a view!', 'I see you!']
 const BIRTHDAY_WISHES = ['Happy birthday!', 'Hip hip hooray!', 'Happy mintday!', '🎉', 'Cake time!']
 
 /**
@@ -85,6 +117,8 @@ export class IslandLife {
   /** On the beach, facing the water */
   private fishingSpots: Spot[] = []
   private fishingTimer = 20
+  private lighthouse: Lighthouse | null = null
+  private lighthouseTimer = 40 + Math.random() * 40
   private shelterSpots: Spot[] = []
   private campfireCenter: Vector3 | null = null
   private spotsReady = false
@@ -116,14 +150,16 @@ export class IslandLife {
   private setupSpots() {
     const world = this.world
     if (!world.island || !world.baseMesh) return
-    const solids: Box3[] = []
+    const solids: { mesh: Mesh; box: Box3 }[] = []
     const vegetation: { mesh: Mesh; box: Box3; center: Vector3 }[] = []
     let fire: Box3 | null = null
     let bench: Mesh | null = null
     const loungers: Mesh[] = []
     const stools: Mesh[] = []
     let blanket: Mesh | null = null
+    let tower: Mesh | null = null
     for (const mesh of world.meshesExcludingIsland) {
+      if (/^M_Light_House/.test(mesh.name)) tower = mesh
       if (mesh.name === 'M_Bench') bench = mesh
       if (/^M_Swimming/.test(mesh.name)) loungers.push(mesh)
       if (/^M_Stool/.test(mesh.name)) stools.push(mesh)
@@ -137,11 +173,13 @@ export class IslandLife {
         vegetation.push({ mesh, box, center: box.getCenter(new Vector3()) })
       } else {
         if (mesh.name.startsWith('M_Fire_Wood')) fire = box
-        solids.push(box.clone().expandByScalar(CLEARANCE))
+        solids.push({ mesh, box: box.clone().expandByScalar(CLEARANCE) })
       }
     }
     const blocked = (p: Vector3, skip?: Mesh) => {
-      if (solids.some((b) => p.x > b.min.x && p.x < b.max.x && p.z > b.min.z && p.z < b.max.z)) return true
+      const inside = ({ mesh, box: b }: (typeof solids)[number]) =>
+        mesh !== skip && p.x > b.min.x && p.x < b.max.x && p.z > b.min.z && p.z < b.max.z
+      if (solids.some(inside)) return true
       // Trunks (and the umbrella pole) are in the middle of their bounds
       return vegetation.some((v) => v.mesh !== skip && Math.hypot(p.x - v.center.x, p.z - v.center.z) < 0.09)
     }
@@ -194,7 +232,107 @@ export class IslandLife {
     }
     if (blanket) this.picnicSpots = this.spotsOnBlanket(blanket, onGround)
     this.fishingSpots = this.findFishingSpots(onGround, blocked)
+    if (tower) this.lighthouse = this.measureLighthouse(tower, onGround, blocked)
     this.spotsReady = true
+  }
+
+  /**
+   * Finds the lighthouse door (the deepest recess in the wall around the
+   * base) and the gallery (its floor, the lamp room wall and the railing)
+   * with raycasts against the tower's mesh
+   */
+  private measureLighthouse(
+    tower: Mesh,
+    onGround: (p: Vector3) => boolean,
+    blocked: (p: Vector3, skip?: Mesh) => boolean
+  ): Lighthouse | null {
+    const box = new Box3().setFromObject(tower)
+    const center = box.getCenter(new Vector3()).setY(0)
+    const ray = new Raycaster()
+    const origin = new Vector3()
+    const direction = new Vector3()
+    const hitDistance = () => ray.intersectObject(tower, false)[0]?.distance ?? null
+    const around = (a: number, r: number, y: number) =>
+      new Vector3(center.x + Math.sin(a) * r, y, center.z + Math.cos(a) * r)
+
+    // Wall radius all around, at door height
+    const STEPS = 72
+    const FAR = 2
+    const radii: number[] = []
+    for (let i = 0; i < STEPS; i++) {
+      const a = (i / STEPS) * Math.PI * 2
+      ray.set(around(a, FAR, box.min.y + 0.15), direction.set(-Math.sin(a), 0, -Math.cos(a)))
+      const d = hitDistance()
+      radii.push(d === null ? Infinity : FAR - d)
+    }
+    const wall = [...radii].sort((a, b) => a - b)[Math.floor(STEPS / 2)]
+    // The door: the angles well inside the wall, averaged
+    let sx = 0
+    let sz = 0
+    let doorRadius = Infinity
+    radii.forEach((r, i) => {
+      if (r > wall - 0.02) return
+      const a = (i / STEPS) * Math.PI * 2
+      sx += Math.sin(a)
+      sz += Math.cos(a)
+      doorRadius = Math.min(doorRadius, r)
+    })
+    if (!Number.isFinite(doorRadius)) return null
+    const doorAngle = Math.atan2(sx, sz)
+    const ground = around(doorAngle, doorRadius, 0)
+    if (!onGround(ground)) return null
+    // The step around the base: its top, and how far out it goes
+    const stepTop = (r: number) => {
+      ray.set(around(doorAngle, r, ground.y + 0.3), direction.set(0, -1, 0))
+      ray.far = 0.4
+      const d = hitDistance()
+      ray.far = Infinity
+      return d === null ? null : ground.y + 0.3 - d
+    }
+    const door = around(doorAngle, doorRadius + 0.01, Math.max(ground.y, stepTop(doorRadius + 0.01) ?? ground.y))
+    let edge = doorRadius
+    while (edge < wall + 0.3 && stepTop(edge + 0.01) !== null) edge += 0.01
+    const stepRadius = Math.max(doorRadius + 0.03, edge - 0.04)
+    const step = around(doorAngle, stepRadius, stepTop(stepRadius) ?? ground.y)
+    let outside: Vector3 | null = null
+    for (const gap of [0.07, 0.1, 0.13, 0.04]) {
+      const p = around(doorAngle, edge + gap, 0)
+      if (onGround(p) && !blocked(p, tower)) {
+        outside = p
+        break
+      }
+    }
+    if (!outside) return null
+
+    // The gallery floor, then the lamp room wall inward and the railing outward
+    const probe = 0.37
+    ray.set(origin.set(center.x + probe, box.max.y + 1, center.z), direction.set(0, -1, 0))
+    const drop = hitDistance()
+    if (drop === null) return null
+    const floorY = box.max.y + 1 - drop
+    let inner = 0
+    let outer = Infinity
+    for (let i = 0; i < 8; i++) {
+      const a = (i / 8) * Math.PI * 2
+      for (const h of [0.04, 0.09]) {
+        ray.set(around(a, probe, floorY + h), direction.set(-Math.sin(a), 0, -Math.cos(a)))
+        const d = hitDistance()
+        if (d !== null) inner = Math.max(inner, probe - d)
+        ray.set(around(a, probe, floorY + h), direction.set(Math.sin(a), 0, Math.cos(a)))
+        const e = hitDistance()
+        if (e !== null) outer = Math.min(outer, probe + e)
+      }
+    }
+    if (!Number.isFinite(outer) || outer - inner < 0.15) return null
+    return {
+      center,
+      door,
+      step,
+      outside,
+      floorY,
+      innerRadius: inner + 0.035,
+      outerRadius: outer - 0.085
+    }
   }
 
   /** On top of a stool, facing the fire; walked up to from the fire side */
@@ -387,7 +525,18 @@ export class IslandLife {
       walker.fishingRod?.dispose()
       walker.fishingRod = null
     }
+    if (activity.kind === 'lighthouse') {
+      walker.binoculars?.dispose()
+      walker.binoculars = null
+    }
     if (!walker.object) return
+    if (activity.kind === 'lighthouse' && this.lighthouse) {
+      // Interrupted inside or up on the gallery: back at the door
+      if (walker.concealed || walker.object.position.y > this.lighthouse.door.y + 0.3) {
+        walker.teleport(this.lighthouse.outside)
+      }
+      walker.conceal(false)
+    }
     walker.cancelGoal()
     walker.releasePose()
     walker.handheldLantern.hidden = false
@@ -499,6 +648,7 @@ export class IslandLife {
     this.updateCampfire(dt)
     this.updateRests(dt)
     this.updateFishing(dt)
+    this.updateLighthouse(dt)
     this.updateBirthdays(dt)
   }
 
@@ -744,6 +894,138 @@ export class IslandLife {
     walker.fishingRod = new FishingRod(walker, spot.water)
     walker.handheldLantern.hidden = true
     return true
+  }
+
+  /** By day, now and then a Skybud climbs the lighthouse to look out with binoculars */
+  private updateLighthouse(dt: number) {
+    if (!this.lighthouse) return
+    const busy = this.night || this.raining
+    let visiting = false
+    for (const [walker, activity] of [...this.activities]) {
+      if (activity.kind !== 'lighthouse') continue
+      visiting = true
+      if (busy) {
+        // Not set off yet: never mind. Up there: one last look and back down
+        if (activity.stage === 'walk') {
+          this.endActivity(walker)
+          continue
+        }
+        activity.looks = Math.min(activity.looks, 1)
+        if (activity.stage === 'look') activity.timer = Math.min(activity.timer, 1)
+      }
+      if (activity.stage !== 'climb' && activity.stage !== 'look' && activity.stage !== 'descend') continue
+      activity.timer -= dt
+      if (activity.timer <= 0) this.lighthouseStep(walker, activity)
+    }
+    if (busy || this.party || visiting) return
+    this.lighthouseTimer -= dt
+    if (this.lighthouseTimer > 0) return
+    this.lighthouseTimer = 70 + Math.random() * 80
+    // The livelier Skybuds are the ones who climb all those stairs
+    const candidates = Walker.walkers
+      .filter((w) => this.isFree(w) && w.isAvailable)
+      .sort((a, b) => a.walkerInfo.laziness - b.walkerInfo.laziness)
+      .slice(0, 4)
+    const walker = pick(candidates)
+    if (walker) this.visitLighthouse(walker)
+  }
+
+  /** Sends a Skybud up the lighthouse to look out with binoculars */
+  visitLighthouse(walker: Walker, looks = 1 + Math.floor(Math.random() * 3)) {
+    const tower = this.lighthouse
+    if (!tower || !this.eligible(walker)) return false
+    if ([...this.activities.values()].some((a) => a.kind === 'lighthouse')) return false
+    this.endActivity(walker)
+    const activity: Activity & { kind: 'lighthouse' } = { kind: 'lighthouse', stage: 'walk', timer: 0, angle: 0, looks }
+    this.activities.set(walker, activity)
+    walker.handheldLantern.hidden = true
+    walker.binoculars = new Binoculars(walker)
+    walker.goTo(tower.outside, {
+      radius: 0.06,
+      onDone: (arrived) => {
+        if (this.activities.get(walker) !== activity) return
+        if (!arrived) {
+          this.endActivity(walker)
+          return
+        }
+        // Up the step and in through the door
+        activity.stage = 'enter'
+        walker.walkStraight(tower.step, () => {
+          if (this.activities.get(walker) !== activity) return
+          walker.walkStraight(tower.door, () => {
+            if (this.activities.get(walker) !== activity) return
+            walker.conceal(true)
+            activity.stage = 'climb'
+            activity.timer = 4 + Math.random() * 3
+          })
+        })
+      }
+    })
+    return true
+  }
+
+  /** On the gallery, `radius` from the tower's axis */
+  private gallery(angle: number, radius: number) {
+    const { center, floorY } = this.lighthouse!
+    return new Vector3(center.x + Math.sin(angle) * radius, floorY, center.z + Math.cos(angle) * radius)
+  }
+
+  /** Puts a Skybud somewhere out of a doorway, already facing the way it's heading */
+  private emerge(walker: Walker, from: Vector3, toward: Vector3) {
+    walker.teleport(from)
+    walker.faceTowards(toward)
+    walker.object.rotation.y = Math.atan2(walker.direction.x, walker.direction.z)
+    walker.conceal(false)
+  }
+
+  /** Moves a lighthouse visit on once a timed stage (climbing, looking, coming down) is over */
+  private lighthouseStep(walker: Walker, activity: Activity & { kind: 'lighthouse' }) {
+    const tower = this.lighthouse!
+    const current = () => this.activities.get(walker) === activity
+    const lookOut = () => {
+      if (!current()) return
+      activity.stage = 'look'
+      activity.timer = 7 + Math.random() * 5
+      walker.holdPose(CharacterState.BINOCULARS, this.gallery(activity.angle, 10))
+      if (walker.walkerInfo.talkative && Math.random() < 0.5) {
+        setTimeout(() => {
+          if (current() && activity.stage === 'look') walker.say(pick(LOOKOUT_WOW), 3)
+        }, 2000 + Math.random() * 3000)
+      }
+    }
+    if (activity.stage === 'climb') {
+      // Out onto the gallery, over to the railing
+      activity.angle = Math.random() * Math.PI * 2
+      const to = this.gallery(activity.angle, tower.outerRadius)
+      this.emerge(walker, this.gallery(activity.angle, tower.innerRadius), to)
+      activity.stage = 'stroll'
+      walker.walkStraight(to, lookOut)
+    } else if (activity.stage === 'look') {
+      activity.looks--
+      if (activity.looks > 0) {
+        // A stroll round the gallery (short enough to clear the lamp room)
+        activity.angle += (Math.random() < 0.5 ? -1 : 1) * (0.6 + Math.random() * 0.7)
+        activity.stage = 'stroll'
+        walker.walkStraight(this.gallery(activity.angle, tower.outerRadius), lookOut)
+      } else {
+        activity.stage = 'leave'
+        walker.walkStraight(this.gallery(activity.angle, tower.innerRadius), () => {
+          if (!current()) return
+          walker.conceal(true)
+          activity.stage = 'descend'
+          activity.timer = 3 + Math.random() * 2
+        })
+      }
+    } else if (activity.stage === 'descend') {
+      this.emerge(walker, tower.door, tower.step)
+      activity.stage = 'exit'
+      walker.walkStraight(tower.step, () => {
+        if (!current()) return
+        walker.walkStraight(tower.outside, () => {
+          if (current()) this.endActivity(walker)
+        })
+      })
+    }
   }
 
   /** Mint anniversary (or forced for testing) */
