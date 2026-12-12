@@ -12,7 +12,7 @@ The repo has three independent parts, each with its own toolchain:
 
 ## Commands
 
-Web app (root, pnpm, Node 20):
+Web app (root, pnpm 12 pinned via `packageManager`, Node 24 LTS — `.nvmrc`; 26 also supported):
 ```
 pnpm install
 pnpm dev        # vite dev server
@@ -21,7 +21,7 @@ pnpm serve      # vite preview
 ```
 There is no lint script and no real test suite for the web app (`pnpm test` runs vitest, which is not installed and has no tests).
 
-Contracts (`cd contracts`, npm — it has its own `package-lock.json` and `node_modules`):
+Contracts (`cd contracts`, npm as bundled with Node — it has its own `package-lock.json` and `node_modules`):
 ```
 npm test                 # hardhat test --network hardhat  (contracts/test/test.ts)
 npm run compile

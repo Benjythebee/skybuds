@@ -4,9 +4,9 @@
   "description": "",
   "main": "index.js",
   "type": "module",
-  "packageManager": "pnpm@10.11.0",
+  "packageManager": "pnpm@12.29.0",
   "engines": {
-    "node": ">=20.0.0 <21.0.0"
+    "node": ">=24.0.0 <27.0.0"
   },
   "scripts": {
     "dev": "vite",
@@ -20,15 +20,15 @@
     "@tailwindcss/vite": "4.1.4",
     "@tanstack/react-query": "^5.75.1",
     "@types/three": "^0.173.0",
-    "@vitejs/plugin-react-swc": "^3.8.0",
+    "@vitejs/plugin-react-swc": "^4.3.3",
     "@wagmi/core": "^2.17.2",
     "cva": "1.0.0-beta.3",
     "events": "^3.3.0",
     "gsap": "^3.12.7",
     "lil-gui": "^0.20.0",
     "lucide-react": "^0.507.0",
-    "react": "^18.3.1",
-    "react-dom": "^18.3.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "stats.js": "^0.17.0",
     "tailwind-merge": "^3.2.0",
     "three": "^0.173.0",
@@ -39,9 +39,9 @@
   },
   "devDependencies": {
     "@shopify/screenshot-glb": "1.9.1",
-    "@types/node": "^20.17.19",
-    "@types/react": "^18.3.18",
-    "@types/react-dom": "^18.3.5",
+    "@types/node": "^24.19.5",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
     "@typescript-eslint/eslint-plugin": "^8.31.0",
     "@typescript-eslint/parser": "^8.31.0",
     "autoprefixer": "^10.4.20",

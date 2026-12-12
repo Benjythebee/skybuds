@@ -1,0 +1,10 @@
+# Dependency build scripts pnpm may run. All are denied, as pnpm 10 did by default:
+# esbuild/@swc/core ship prebuilt binaries, bufferutil/utf-8-validate/keccak have JS fallbacks,
+# and puppeteer (used by scripts/take_screenshots.sh) would download Chromium.
+allowBuilds:
+  '@swc/core': false
+  bufferutil: false
+  esbuild: false
+  keccak: false
+  puppeteer: false
+  utf-8-validate: false
