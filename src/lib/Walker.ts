@@ -577,14 +577,16 @@ export class Walker {
       }
     )
 
-    // Make the walker face where the camera will end up (the azimuth is kept)
-    const direction = new Vector3(
-      camera.position.x - world.controls.target.x,
-      0,
-      camera.position.z - world.controls.target.z
-    ).normalize()
-
-    walker.direction.copy(direction)
+    // Make the walker face where the camera will end up (the azimuth is kept),
+    // unless it is busy in a pose (lounging, fishing...): it stays as it is
+    if (!walker.heldPose) {
+      const direction = new Vector3(
+        camera.position.x - world.controls.target.x,
+        0,
+        camera.position.z - world.controls.target.z
+      ).normalize()
+      walker.direction.copy(direction)
+    }
 
     Walker.events.emit('walkerSelected', walker)
   }

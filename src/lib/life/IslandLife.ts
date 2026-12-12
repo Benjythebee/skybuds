@@ -6,7 +6,6 @@ import type { Weather } from '../atmosphere/Weather'
 import { Confetti } from '../atmosphere/Confetti'
 import { PartyHat } from '../wearables/PartyHat'
 import { FishingRod } from '../wearables/FishingRod'
-import { isViewMode } from '../utils/featureFlags'
 
 /**
  * A place one Skybud can occupy (a seat by the fire, a dry spot under a tree).
@@ -366,11 +365,12 @@ export class IslandLife {
     return seats
   }
 
-  /** Walkers that routines may use (not being edited, not posing for a screenshot) */
+  /** Walkers that routines may use (not being designed, not posing for a screenshot) */
   private eligible(walker: Walker) {
     if (!walker.object || walker.paused) return false
-    // In the normal UI a focused Skybud is being looked at (or designed): leave it alone
-    if (!isViewMode && Walker.focusedWalker === walker) return false
+    // A draft open in the creation studio is left alone. A Skybud that is
+    // only being looked at (clicked) carries on with whatever it's doing.
+    if (!walker.isMinted && Walker.focusedWalker === walker) return false
     return true
   }
 
