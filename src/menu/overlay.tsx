@@ -51,12 +51,15 @@ export const Overlay: React.FC<any> = () => {
     query: { enabled: !!hash },
   })
 
-  const wagmiClient = usePublicClient()
+  const targetChainId = parseInt(import.meta.env.VITE_CURRENT_CHAIN_ID || '84532')
+  // The mint always targets VITE_CURRENT_CHAIN_ID, so pick the contract for that chain, not the wallet's current one
+  const mintContractAddress = targetChainId != 84532 ? import.meta.env.VITE_SKYBUDS_MAINNET : import.meta.env.VITE_DEPLOYED_SKYBUDS_SEPOLIA
+  const wagmiClient = usePublicClient({ chainId: targetChainId })
   const onMint = async (imageUrl:string) => {
-    
-    if(chainId != import.meta.env.VITE_CURRENT_CHAIN_ID){
+
+    if(chainId !== targetChainId){
       try{
-        await switchChainAsync(import.meta.env.VITE_CURRENT_CHAIN_ID)
+        await switchChainAsync({ chainId: targetChainId })
       }catch(e){
         console.error('Error switching chain:', e)
         return
@@ -83,7 +86,7 @@ export const Overlay: React.FC<any> = () => {
       console.log('Minting with parameters:', args)
     try{
       const tx = await wagmiClient?.estimateContractGas({
-        address: (contractAddress || '0x') as `0x${string}`,
+        address: (mintContractAddress || '0x') as `0x${string}`,
         abi: SkybudsABI.abi,
         functionName: 'mint',
         args,
@@ -94,9 +97,9 @@ export const Overlay: React.FC<any> = () => {
     }
 
     writeContract({
-      address:(contractAddress||'0x') as `0x${string}`,
+      address:(mintContractAddress||'0x') as `0x${string}`,
       abi:SkybudsABI.abi,
-      chainId:parseInt(import.meta.env.VITE_CURRENT_CHAIN_ID||'84532'),
+      chainId:targetChainId,
       functionName:'mint',
       args,
     },{
