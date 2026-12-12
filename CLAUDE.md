@@ -70,7 +70,7 @@ Chain selection convention used throughout the frontend: `chainId != 84532` ⇒ 
 
 ### Serverless (`serverless/packages/skybuds/*/main.go`)
 Each action takes `chain` = `testnet` | `base` and proxies Alchemy so the key stays server-side:
-- `get_nfts` — all tokens' raw metadata (used to populate the island).
+- `get_nfts` — all tokens' raw metadata minus `image`, plus `mintedAt` (ISO string or null; from `alchemy_getAssetTransfers` mints, since `getNFTsForContract`'s `mint` object is all nulls for SkyBuds). Used to populate the island.
 - `get_owned_nfts?ownerWallet=` — tokens owned by a wallet (user tab, `useOwnedSkybuds`).
 - `get_owner?tokenId=` — owner of a token (fallback in `useSkyBudOwner` when there is no injected wallet).
 The function base URL (`https://faas-sfo3-....doserverless.co/.../skybuds/<action>`) is hardcoded in `src/hooks/useSkybuds.ts`, `useOwnedSkybuds.ts`, `useOwner.ts`.
@@ -100,7 +100,7 @@ URL flags (`lib/utils/featureFlags.ts`): `?view=true` hides all wallet/menus (di
 ## Known issues / gotchas
 - Metadata contract history: the original mainnet metadata contract (`0x25B9…7346`) had unprotected `updateWearables` / `updateBase64Uri` / `deleteTokenMetadata`. On 2026-12-12 it was replaced via `migrate-metadata:mainnet` with `0xF222…8CA1`, which is owned by SkyBuds and rejects direct calls (verified on-chain). The old contract is still open but nothing reads it any more. Nothing in `src/` or `serverless/` reads `VITE_DEPLOYED_METADATA_*`; the app reaches metadata through `SkyBuds.tokenURI`.
 - `SkyBuds.updateBase64Uri` is `onlyOwner` *and* requires the caller to own the token, so in practice only the contract owner can use it on their own tokens.
-- `get_nfts` doesn't follow Alchemy's `pageKey`, so only the first page (100) of tokens is returned; it also returns an error for the whole batch if any single token is missing metadata.
+- `get_nfts` follows Alchemy's `pageKey` (sent back as `startToken`) and skips, with a log line, tokens that have no usable metadata. It **drops `image`** from each token: the on-chain JPEG is ~20 KB of base64 and DO Functions cap a result at 1 MB, which would break at ~50 tokens (without images it's ~400 bytes/token). The overlay reads the image from `tokenURI` when a loaded Skybud is selected (`src/web3/skybudImage.ts`, keyed on `walkerInfo.chain`). Don't add large fields back to that response.
 - `LoadedSkyBuds` always loads `'base'` (mainnet), even when the app is otherwise on Sepolia.
 - An older Alchemy key is still in git history (it was hardcoded in `hardhat.config.ts` until 2026-12-12). Rotate or delete it in the Alchemy dashboard if that hasn't been done.
 - `MetadataEncoding.sol` imports `hardhat/console.sol` and logs in `uintToHexString`.

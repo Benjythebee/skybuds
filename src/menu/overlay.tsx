@@ -12,6 +12,7 @@ import { useWearableOverlayStore } from '../store/wearableOverlayStore'
 import { useSkyBudOwner } from '../hooks/useOwner'
 import { Spinner } from '../components/spinner'
 import { getAttribute, SkyBudMetadata } from '../web3/utils'
+import { fetchSkyBudImage } from '../web3/skybudImage'
 import { readContract } from '@wagmi/core'
 import { config } from '../lib/web3/provider'
 
@@ -23,6 +24,8 @@ export const Overlay: React.FC<any> = () => {
 
   const { isOpen, setOpen } = useWearableOverlayStore()
   const [walker, setWalker] = React.useState<Walker | null>(null)
+  // The walker currently selected, readable from async callbacks.
+  const selectedWalkerRef = React.useRef<Walker | null>(null)
   const ref = React.useRef<HTMLDivElement>(null)
   const [imageUrl, setImageUrl] = React.useState<string>('')
   const [talkative, setTalkative] = React.useState<boolean>(false)
@@ -188,10 +191,20 @@ export const Overlay: React.FC<any> = () => {
 
   React.useEffect(() => {
     const onSelected = (walker: Walker) => {
+      selectedWalkerRef.current = walker
       setWalker(walker)
       setTokenId(walker.walkerInfo.tokenId)
       setName(walker.walkerInfo.name)
       setImageUrl(walker.walkerInfo.image_url || '')
+      const info = walker.walkerInfo
+      if (!info.image_url && info.chain && walker.isMinted) {
+        fetchSkyBudImage(info.chain, info.tokenId)
+          .then((image) => {
+            info.image_url = image
+            if (selectedWalkerRef.current === walker) setImageUrl(image)
+          })
+          .catch((e) => console.error('Error fetching Skybud image:', e))
+      }
       setTalkative(walker.walkerInfo.talkative)
       setSpeed(walker.walkerInfo.speed)
       setLaziness(walker.walkerInfo.laziness)
@@ -199,6 +212,7 @@ export const Overlay: React.FC<any> = () => {
     }
 
     const onUnselected = () => {
+      selectedWalkerRef.current = null
       setWalker(null)
     }
 

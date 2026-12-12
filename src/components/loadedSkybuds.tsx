@@ -34,7 +34,10 @@ export const LoadedSkyBuds = () => {
                 const walker = Walker.create(world,undefined,{
                     tokenId: parseInt(skyBud.tokenId),
                     name: skyBud.name,
+                    // get_nfts leaves the image out; the overlay reads it from
+                    // tokenURI on selection (see web3/skybudImage.ts).
                     image_url: skyBud.image,
+                    chain: 'base',
                     creator: '0x0000',
                     description: skyBud.description,
                     talkative: talkative,

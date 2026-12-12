@@ -168,6 +168,8 @@ type WalkerMetaInfo = {
   color: number
   creator: string
   description: string
+  /** Set for Skybuds loaded from the chain: where to read image_url from when it is empty. */
+  chain?: 'base' | 'testnet'
 }
 
 type walkerParams = {
@@ -985,7 +987,8 @@ export class Walker {
       speed: meta?.speed ?? parseFloat((0.1 + Math.random() * 0.3).toFixed(2)),
       image_url: meta?.image_url || '',
       creator: meta?.creator || 'unknown',
-      description: meta?.description || 'A Skybud'
+      description: meta?.description || 'A Skybud',
+      chain: meta?.chain
     }
 
     const material = new MeshStandardMaterial({

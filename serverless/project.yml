@@ -5,6 +5,9 @@ packages:
     actions:
       - name: get_nfts
         runtime: 'go:default'
+        # Follows Alchemy's pages (100 tokens each, up to 10 for 1000 tokens).
+        limits:
+          timeout: 30000
         environment:
           ALCHEMY_KEY: "${ALCHEMY_KEY}"
           DEPLOYED_SKYBUDS_BASE: "${DEPLOYED_SKYBUDS_BASE}"
