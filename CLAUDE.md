@@ -18,6 +18,7 @@ pnpm install
 pnpm dev        # vite dev server
 pnpm build      # -> dist/
 pnpm serve      # vite preview
+pnpm run deploy # build and publish to Cloudflare by hand
 ```
 There is no lint script and no real test suite for the web app (`pnpm test` runs vitest, which is not installed and has no tests).
 
@@ -43,6 +44,8 @@ Go is built remotely (runtime `go:default`, currently go 1.25). On Windows, `doc
 Utility scripts (root):
 - `scripts/take_screenshots.sh <dir> [overwrite]` — renders a 256×256 PNG thumbnail next to every `.glb` (used for wearable icons in `public/assets`).
 - `npx tsx scripts/openAIVoice.ts sk-... [-o] [-c]` — generates TTS mp3s from root `voices.json` via OpenAI and copies the JSON to `src/data/voices.json`. The voice data is not currently wired into the app (only `src/voice.type.ts` references the shape).
+
+The web app is a static-assets Cloudflare Worker (`cloudflare.config.ts`), deployed by `.github/workflows/deploy.yml` on every push to `master`. The workflow takes the `VITE_*` values from GitHub repository variables and needs the `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` secrets. The Read API is still on DigitalOcean Functions.
 
 ## Environment (root `.env`, Vite)
 
@@ -100,7 +103,7 @@ URL flags (`lib/utils/featureFlags.ts`): `?view=true` hides all wallet/menus (di
 ## Conventions
 - Prettier: no semicolons, single quotes, no trailing commas (`.prettierrc`). Existing code is not consistently formatted — don't reformat unrelated lines.
 - Imperative Three.js classes live in `src/lib`, React only wires them up. Prefer extending those classes over moving scene logic into components.
-- Static assets go in `public/assets` (models + same-name `.png` thumbnail), `public/audio`, `public/images`. Source `.blend` files are kept alongside.
+- Static assets go in `public/assets` (models + same-name `.png` thumbnail), `public/audio`, `public/images`. Source `.blend` files sit alongside but are gitignored and never deployed.
 - Wearable IDs are permanent once minted on mainnet: never renumber or reuse an existing key in `ITEMS_LIST`; append new ones.
 
 ## Known issues / gotchas

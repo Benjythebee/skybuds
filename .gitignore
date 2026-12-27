@@ -43,3 +43,11 @@ contracts/.openzeppelin
 contracts/artifacts
 contracts/cache
 contracts/typechain-types
+
+# blender sources
+*.blend
+*.blend[0-9]*
+
+# cloudflare
+.cloudflare
+.wrangler

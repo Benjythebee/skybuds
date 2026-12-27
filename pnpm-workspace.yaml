@@ -2,6 +2,7 @@
 # esbuild/@swc/core ship prebuilt binaries, bufferutil/utf-8-validate/keccak have JS fallbacks,
 # and puppeteer (used by scripts/take_screenshots.sh) would download Chromium.
 allowBuilds:
+  workerd: false
   '@swc/core': false
   bufferutil: false
   esbuild: false

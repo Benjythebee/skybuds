@@ -1,0 +1,5 @@
+# Replaces cf's default ignore rules
+.assetsignore
+.DS_Store
+*.blend
+*.blend[0-9]*
